@@ -485,3 +485,15 @@ html.reduce-motion *::after {
   animation: none !important;
   transition-duration: 0.01ms !important;
 }
+
+/* At higher zoom, scroll the keyboard with the options so both remain reachable. */
+@media (max-height: 740px), (max-width: 1023px) {
+  .editor-workspace {
+    overflow-y: auto;
+  }
+
+  .editor-options {
+    flex: none;
+    overflow: visible;
+  }
+}
