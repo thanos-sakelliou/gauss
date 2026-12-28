@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Globe, Lock, Monitor, Paintbrush } from 'lucide-react';
 import {
   AKKO_CODE_TO_DOM,
@@ -51,6 +52,7 @@ export type KeyboardHighlightFeature =
   | null;
 
 interface KeyboardVisualProps {
+  desktopZoom?: number;
   activeTab: StudioTab;
   activeLayer?: KeymapLayerId;
   advSubTab?: 'socd' | 'dks' | 'modtap' | 'toggle';
@@ -167,7 +169,56 @@ function describeMinimalArrowTip(
   return `M ${wingOut.x.toFixed(2)} ${wingOut.y.toFixed(2)} L ${tip.x.toFixed(2)} ${tip.y.toFixed(2)} L ${wingIn.x.toFixed(2)} ${wingIn.y.toFixed(2)}`;
 }
 
+// The keyboard is scaled to fit. Render inspection cards outside that transform
+// so their text follows the same zoom as the rest of the editor.
+function KeyDetails({ anchor, knob, children }: {
+  anchor: Element;
+  knob?: boolean;
+  children: React.ReactNode;
+}) {
+  const panel = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    const card = panel.current;
+    if (!card) return;
+    const place = () => {
+      const key = anchor.getBoundingClientRect();
+      const { width, height } = card.getBoundingClientRect();
+      const gap = 8;
+      const left = knob ? key.right - width : key.left + (key.width - width) / 2;
+      const above = key.top - height - gap;
+      const below = key.bottom + gap;
+      const top = below + height <= window.innerHeight - gap || (above < gap && key.top < window.innerHeight / 2)
+        ? below : above;
+      card.style.left = Math.max(gap, Math.min(left, window.innerWidth - width - gap)) + 'px';
+      card.style.top = Math.max(gap, Math.min(top, window.innerHeight - height - gap)) + 'px';
+    };
+    place();
+    const observer = new ResizeObserver(place);
+    observer.observe(card);
+    window.addEventListener('resize', place);
+    window.addEventListener('scroll', place, true);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', place);
+      window.removeEventListener('scroll', place, true);
+    };
+  }, [anchor, knob]);
+
+  return createPortal(
+    <div
+      ref={panel}
+      role="tooltip"
+      className={`animate-tooltip-in pointer-events-none fixed z-[9999] max-w-[calc(100vw-16px)] rounded-xl border border-zinc-700/90 bg-[#0b0e15]/96 p-3 text-[13px] text-zinc-200 shadow-2xl shadow-black/80 backdrop-blur-md ${knob ? 'w-72' : 'w-64'}`}
+    >
+      {children}
+    </div>,
+    document.body
+  );
+}
+
 export const KeyboardVisual: React.FC<KeyboardVisualProps> = ({
+  desktopZoom = 1,
   activeTab,
   activeLayer = 'base',
   advSubTab,
@@ -261,8 +312,9 @@ export const KeyboardVisual: React.FC<KeyboardVisualProps> = ({
   perKeyRgbRef.current = perKeyRgb;
 
   const [boardScale, setBoardScale] = useState(1);
-  const [hoveredKeyIdx, setHoveredKeyIdx] = useState<number | null>(null);
-  const [hoveredKnobPart, setHoveredKnobPart] = useState<number | null>(null);
+  const [hover, setHover] = useState<{ anchor: Element; index: number; knob?: boolean } | null>(null);
+  const hoveredKeyIdx = hover && !hover.knob ? hover.index : null;
+  const hoveredKnobPart = hover?.knob ? hover.index : null;
   const dragModeRef = useRef<'add' | 'remove' | 'paint' | 'erase' | null>(null);
   const selectedRef = useRef(selectedKeys);
   selectedRef.current = selectedKeys;
@@ -734,10 +786,12 @@ export const KeyboardVisual: React.FC<KeyboardVisualProps> = ({
       const w = el.clientWidth;
       if (w > 0) {
         const widthScale = w / trayW;
-        // Gently cap height relative to viewport so the keyboard + options below fit comfortably
-        const maxTrayH = Math.max(225, Math.min(trayH * 0.92, window.innerHeight * 0.355));
+        // Zoom reduces the CSS viewport height. Don't undo the user's zoom
+        // when sizing the keyboard, but still fit every key within its row.
+        const heightBudget = window.innerHeight * 0.355 * Math.max(1, desktopZoom);
+        const maxTrayH = Math.max(225, Math.min(trayH * 0.92, heightBudget));
         const heightScale = maxTrayH / trayH;
-        setBoardScale(Math.min(1, Math.max(0.45, Math.min(widthScale, heightScale))));
+        setBoardScale(Math.min(1, widthScale, Math.max(0.45, heightScale)));
       }
     };
     updateScale();
@@ -748,7 +802,10 @@ export const KeyboardVisual: React.FC<KeyboardVisualProps> = ({
       ro.disconnect();
       window.removeEventListener('resize', updateScale);
     };
-  }, [trayW, trayH]);
+  }, [trayW, trayH, desktopZoom]);
+
+  // A resized keyboard may no longer be under the pointer.
+  useEffect(() => setHover(null), [boardScale, activeLayout]);
 
   const perfFocus =
     activeTab === 'performance' &&
@@ -935,10 +992,7 @@ export const KeyboardVisual: React.FC<KeyboardVisualProps> = ({
             onContextMenu={(e) => {
               if (isPaintingNow) e.preventDefault();
             }}
-            onPointerLeave={() => {
-              setHoveredKeyIdx(null);
-              setHoveredKnobPart(null);
-            }}
+            onPointerLeave={() => setHover(null)}
           >
           {/* Left & Right Side LED Diffuser Strips (boards with sideLightLayout) */}
           {supportsSideLed && (() => {
@@ -1155,11 +1209,8 @@ export const KeyboardVisual: React.FC<KeyboardVisualProps> = ({
                         role="button"
                         aria-label="Knob Turn Left (CCW)"
                         className="cursor-pointer"
-                        onPointerEnter={() => {
-                          setHoveredKeyIdx(null);
-                          setHoveredKnobPart(ccwIdx);
-                        }}
-                        onPointerLeave={() => setHoveredKnobPart(null)}
+                        onPointerEnter={(e) => setHover({ anchor: e.currentTarget.ownerSVGElement ?? e.currentTarget, index: ccwIdx, knob: true })}
+                        onPointerLeave={() => setHover(null)}
                         onClick={() => toggleKnobPart(ccwIdx)}
                       >
                         <path
@@ -1191,11 +1242,8 @@ export const KeyboardVisual: React.FC<KeyboardVisualProps> = ({
                         role="button"
                         aria-label="Knob Turn Right (CW)"
                         className="cursor-pointer"
-                        onPointerEnter={() => {
-                          setHoveredKeyIdx(null);
-                          setHoveredKnobPart(cwIdx);
-                        }}
-                        onPointerLeave={() => setHoveredKnobPart(null)}
+                        onPointerEnter={(e) => setHover({ anchor: e.currentTarget.ownerSVGElement ?? e.currentTarget, index: cwIdx, knob: true })}
+                        onPointerLeave={() => setHover(null)}
                         onClick={() => toggleKnobPart(cwIdx)}
                       >
                         <path
@@ -1233,11 +1281,8 @@ export const KeyboardVisual: React.FC<KeyboardVisualProps> = ({
                         transformOrigin: `${cx}px ${cy}px`,
                         transition: 'transform 220ms cubic-bezier(0.16, 1, 0.3, 1)',
                       }}
-                      onPointerEnter={() => {
-                        setHoveredKeyIdx(null);
-                        setHoveredKnobPart(pressIdx);
-                      }}
-                      onPointerLeave={() => setHoveredKnobPart(null)}
+                      onPointerEnter={(e) => setHover({ anchor: e.currentTarget.ownerSVGElement ?? e.currentTarget, index: pressIdx, knob: true })}
+                      onPointerLeave={() => setHover(null)}
                       onClick={() => toggleKnobPart(pressIdx)}
                     >
                       {/* Soft drop shadow for keycap elevation parity */}
@@ -1515,6 +1560,10 @@ export const KeyboardVisual: React.FC<KeyboardVisualProps> = ({
                   : `${formatUnitsMm(cfg.actuationUnits, false, unitsPerMm)}`;
               }
 
+              // Two three-decimal readings do not fit side by side on a 1u cap.
+              const paired = hasSeparateRelease || (cfg?.rtEnabled && !isMechKey);
+              const stackValues = paired && (width < 88 || k.isIsoEnter) && !perfFocus;
+
               const advHighlightCap =
                 advFocus === 'socd'
                   ? 'keycap-surface border-emerald-400/80 bg-gradient-to-b from-emerald-500/20 to-[#0d1814] shadow-[0_0_12px_-3px_rgba(52,211,153,0.45)] hover:border-emerald-300'
@@ -1666,9 +1715,8 @@ export const KeyboardVisual: React.FC<KeyboardVisualProps> = ({
                     keyDomRefs.current.set(k.keyIdx, cur);
                   }}
                   onPointerDown={(e) => handleKeyPointerDown(k.keyIdx, e)}
-                  onPointerEnter={() => {
-                    setHoveredKnobPart(null);
-                    setHoveredKeyIdx(k.keyIdx);
+                  onPointerEnter={(e) => {
+                    setHover({ anchor: e.currentTarget, index: k.keyIdx });
                     handleKeyPointerEnter(k.keyIdx);
                   }}
                   style={{
@@ -1926,7 +1974,7 @@ export const KeyboardVisual: React.FC<KeyboardVisualProps> = ({
                     )}
                   </div>
 
-                  {/* Bottom Row: Side-by-side Actuation & RT (smoothly glides to centered/vertical when focused) */}
+                  {/* Bottom Row: Actuation & RT */}
                   {activeTab === 'performance' ? (
                     <div
                       style={{
@@ -1937,15 +1985,16 @@ export const KeyboardVisual: React.FC<KeyboardVisualProps> = ({
                     >
                       {bottomReadout && (
                         <span
+                          style={stackValues ? { bottom: 14 } : undefined}
                           className={`absolute bottom-0 inline-flex shrink-0 items-center font-mono tabular-nums tracking-tighter transition-[left,bottom,translate,scale,transform,opacity,color,background-color,box-shadow] duration-200 ease-out ${
                             isSwitchFocused
-                              ? 'pointer-events-none left-0 bottom-0 translate-x-0 scale-75 opacity-0 text-[8.5px] leading-[1.3]'
+                              ? 'pointer-events-none left-0 bottom-0 translate-x-0 scale-75 opacity-0 text-[12px] leading-none'
                               : isActFocused
                                 ? hasSeparateRelease
-                                  ? 'left-1/2 bottom-[13px] -translate-x-1/2 rounded bg-amber-400/20 px-1 py-px text-[8px] font-bold leading-none text-amber-200 ring-1 ring-amber-400/85 shadow-[0_0_8px_rgba(251,191,36,0.65)]'
-                                  : 'left-1/2 bottom-0 -translate-x-1/2 rounded bg-amber-400/20 px-1.5 py-px text-[9px] font-bold leading-[1.3] text-amber-200 ring-1 ring-amber-400/85 shadow-[0_0_8px_rgba(251,191,36,0.65)]'
-                                : `left-0 bottom-0 translate-x-0 text-[8.5px] leading-[1.3] ${
-                                    isMechKey ? 'font-semibold text-amber-300' : 'text-zinc-400'
+                                  ? 'left-1/2 bottom-[14px] -translate-x-1/2 rounded bg-amber-400/20 px-1 py-px text-[10px] font-bold leading-none text-amber-200 ring-1 ring-amber-400/85 shadow-[0_0_8px_rgba(251,191,36,0.65)]'
+                                  : 'left-1/2 bottom-0 -translate-x-1/2 rounded bg-amber-400/20 px-1.5 py-px text-[12px] font-bold leading-[1.3] text-amber-200 ring-1 ring-amber-400/85 shadow-[0_0_8px_rgba(251,191,36,0.65)]'
+                                : `left-0 bottom-0 translate-x-0 text-[12px] leading-none ${
+                                    isMechKey ? 'font-semibold text-amber-300' : 'font-medium text-zinc-300'
                                   }`
                           }`}
                         >
@@ -1954,12 +2003,13 @@ export const KeyboardVisual: React.FC<KeyboardVisualProps> = ({
                       )}
                       {perfFocus !== 'rt' && hasSeparateRelease && cfg && (
                         <span
+                          style={stackValues ? { left: 0, right: 'auto' } : undefined}
                           className={`animate-badge-in absolute bottom-0 inline-flex shrink-0 items-center font-mono tabular-nums tracking-tighter transition-[right,translate,scale,transform,opacity,color,background-color,box-shadow] duration-200 ease-out ${
                             isSwitchFocused
-                              ? 'pointer-events-none right-0 translate-x-0 scale-75 opacity-0 text-[8.5px] font-semibold leading-[1.3] text-emerald-400'
+                              ? 'pointer-events-none right-0 translate-x-0 scale-75 opacity-0 text-[11px] font-semibold leading-[1.3] text-emerald-400'
                               : isActFocused
-                                ? 'right-1/2 translate-x-1/2 rounded bg-emerald-400/20 px-1 py-px text-[8px] font-bold leading-none text-emerald-200 ring-1 ring-emerald-400/85 shadow-[0_0_8px_rgba(52,211,153,0.65)]'
-                                : 'right-0 translate-x-0 text-[8.5px] font-semibold leading-[1.3] text-emerald-400'
+                                ? 'right-1/2 translate-x-1/2 rounded bg-emerald-400/20 px-1 py-px text-[10px] font-bold leading-none text-emerald-200 ring-1 ring-emerald-400/85 shadow-[0_0_8px_rgba(52,211,153,0.65)]'
+                                : 'right-0 translate-x-0 text-[12px] font-semibold leading-none text-emerald-400'
                           }`}
                         >
                           {formatUnitsMm(cfg.releaseUnits, false, unitsPerMm)}
@@ -1968,20 +2018,21 @@ export const KeyboardVisual: React.FC<KeyboardVisualProps> = ({
                       {cfg?.rtEnabled && !isMechKey && perfFocus !== 'actuation' && (
                         <>
                           <span
+                            style={stackValues ? { left: 0, right: 'auto' } : undefined}
                             className={`absolute shrink-0 font-mono tabular-nums tracking-tighter leading-none transition-[right,bottom,translate,scale,transform,opacity,color,background-color,box-shadow] duration-200 ease-out ${
                               isSwitchFocused
-                                ? 'pointer-events-none right-0 bottom-0 translate-x-0 scale-75 opacity-0 text-[8.5px] font-semibold text-sky-400'
+                                ? 'pointer-events-none right-0 bottom-0 translate-x-0 scale-75 opacity-0 text-[11px] font-semibold text-sky-400'
                                 : isRtFocused
                                   ? hasSeparateRt
-                                    ? 'right-1/2 bottom-[13px] translate-x-1/2 rounded bg-sky-400/20 px-1 py-px text-[8px] font-bold text-sky-200 ring-1 ring-sky-400/85 shadow-[0_0_8px_rgba(56,189,248,0.75)]'
-                                    : 'right-1/2 bottom-0 translate-x-1/2 rounded bg-sky-400/20 px-1.5 py-px text-[9px] font-bold text-sky-200 ring-1 ring-sky-400/85 shadow-[0_0_8px_rgba(56,189,248,0.75)]'
-                                  : 'right-0 bottom-0 translate-x-0 text-[8.5px] font-semibold text-sky-400'
+                                    ? 'right-1/2 bottom-[14px] translate-x-1/2 rounded bg-sky-400/20 px-1 py-px text-[10px] font-bold text-sky-200 ring-1 ring-sky-400/85 shadow-[0_0_8px_rgba(56,189,248,0.75)]'
+                                    : 'right-1/2 bottom-0 translate-x-1/2 rounded bg-sky-400/20 px-1.5 py-px text-[12px] font-bold text-sky-200 ring-1 ring-sky-400/85 shadow-[0_0_8px_rgba(56,189,248,0.75)]'
+                                  : 'right-0 bottom-0 translate-x-0 text-[12px] font-semibold text-sky-400'
                             }`}
                           >
                             {formatUnitsMm(cfg.rtPressUnits, false, unitsPerMm)}
                           </span>
                           {isRtFocused && hasSeparateRt && (
-                            <span className="animate-badge-in absolute right-1/2 bottom-0 translate-x-1/2 shrink-0 rounded bg-violet-400/20 px-1 py-px font-mono text-[8px] font-bold tabular-nums tracking-tighter leading-none text-violet-200 ring-1 ring-violet-400/85 shadow-[0_0_8px_rgba(167,139,250,0.75)]">
+                            <span className="animate-badge-in absolute right-1/2 bottom-0 translate-x-1/2 shrink-0 rounded bg-violet-400/20 px-1 py-px font-mono text-[10px] font-bold tabular-nums tracking-tighter leading-none text-violet-200 ring-1 ring-violet-400/85 shadow-[0_0_8px_rgba(167,139,250,0.75)]">
                               {formatUnitsMm(cfg.rtReleaseUnits, false, unitsPerMm)}
                             </span>
                           )}
@@ -1994,7 +2045,7 @@ export const KeyboardVisual: React.FC<KeyboardVisualProps> = ({
                           }`}
                         >
                           <span
-                            className={`max-w-full truncate rounded px-1 py-px font-mono text-[8px] font-bold tracking-tighter leading-none ring-1 ${
+                            className={`max-w-full truncate rounded px-1 py-px font-mono text-[10px] font-bold tracking-tighter leading-none ring-1 ${
                               isMechKey
                                 ? 'bg-amber-400/20 text-amber-200 ring-amber-400/85 shadow-[0_0_8px_rgba(251,191,36,0.65)]'
                                 : 'bg-teal-400/20 text-teal-200 ring-teal-400/85 shadow-[0_0_8px_rgba(45,212,191,0.65)]'
@@ -2012,7 +2063,7 @@ export const KeyboardVisual: React.FC<KeyboardVisualProps> = ({
                     >
                       {(bottomReadout || ModTapHoldIcon) && (
                         <span
-                          className={`inline-flex items-center gap-0.5 truncate font-mono text-[8.5px] tabular-nums tracking-tighter leading-[1.3] transition-colors duration-150 ${
+                          className={`inline-flex items-center gap-0.5 truncate font-mono text-[10.5px] tabular-nums tracking-tighter leading-[1.3] transition-colors duration-150 ${
                             advFocus === 'socd' && cfg?.mode === 7
                               ? 'rounded bg-emerald-400/20 px-1 py-px -mx-0.5 font-bold text-emerald-200 ring-1 ring-emerald-400/85 shadow-[0_0_8px_rgba(52,211,153,0.65)]'
                               : advFocus === 'dks' && cfg?.mode === 2
@@ -2057,25 +2108,12 @@ export const KeyboardVisual: React.FC<KeyboardVisualProps> = ({
             })}
 
             {/* Rotary Knob Hover Popup (highlights whichever of ↺ / ⏺ / ↻ is hovered) */}
-            {hoveredKnobPart !== null && activeLayout.knob && (() => {
-              const popupW = 240;
-              const knobPxX = activeLayout.knob.x * UNIT_PX;
-              const knobPxY = activeLayout.knob.y * UNIT_PX;
-              const popupLeft = Math.max(0, Math.min(boardW - popupW, knobPxX + UNIT_PX - popupW));
-              const showAbove = knobPxY + UNIT_PX + 120 > boardH && knobPxY > 120;
-              return (
-              <div
-                style={{
-                  left: `${popupLeft}px`,
-                  top: showAbove ? undefined : `${knobPxY + UNIT_PX + 6}px`,
-                  bottom: showAbove ? `${boardH - knobPxY + 6}px` : undefined,
-                }}
-                className="animate-tooltip-in pointer-events-none absolute z-40 w-60 rounded-xl border border-zinc-700/90 bg-[#0b0e15]/96 p-3 text-[11px] shadow-2xl shadow-black/80 backdrop-blur-md"
-              >
+            {hover?.knob && activeLayout.knob && (
+              <KeyDetails anchor={hover.anchor} knob>
                 <div className="mb-2 flex items-center justify-between border-b border-zinc-800/90 pb-1.5">
                   <span className="font-semibold text-amber-300">Rotary Encoder Knob</span>
                 </div>
-                <div className="space-y-1 text-[10px]">
+                <div className="space-y-1 text-xs">
                   {activeLayout.knob?.actions.map((ka) => {
                     const code =
                       keymap[ka.keyIdx] ?? (activeLayer === 'base' ? ka.defaultCode : 0);
@@ -2089,13 +2127,13 @@ export const KeyboardVisual: React.FC<KeyboardVisualProps> = ({
                           isFocused ? 'bg-amber-500/15 ring-1 ring-amber-400/40' : ''
                         }`}
                       >
-                        <span className={isFocused ? 'font-semibold text-amber-200' : 'text-zinc-400'}>
+                        <span className={isFocused ? 'shrink-0 font-semibold text-amber-200' : 'shrink-0 text-zinc-400'}>
                           {ka.shortLabel}
                         </span>
                         <span
-                          className={`inline-flex items-center gap-1 font-semibold ${
+                          className={`inline-flex min-w-0 items-center gap-1 text-right font-semibold ${
                             code === 0
-                              ? 'text-zinc-500'
+                              ? 'text-zinc-400'
                               : isFocused
                                 ? 'text-amber-200'
                                 : 'text-sky-200'
@@ -2112,17 +2150,16 @@ export const KeyboardVisual: React.FC<KeyboardVisualProps> = ({
                     );
                   })}
                 </div>
-                <div className="mt-2 border-t border-zinc-800/80 pt-1.5 text-[10px] text-zinc-500">
+                <div className="mt-2 border-t border-zinc-800/80 pt-1.5 text-xs text-zinc-400">
                   {activeTab === 'keymap' || activeTab === 'macros'
                     ? 'Click ↺, center dial, or ↻ to select & assign'
                     : 'Switch to Remap & Layers or Macros to customize'}
                 </div>
-              </div>
-              );
-            })()}
+              </KeyDetails>
+            )}
 
             {/* Premium Floating Key Hover Popup (Wootility-style inspection card) */}
-            {hoveredKeyIdx !== null && (() => {
+            {hover && hoveredKeyIdx !== null && (() => {
               const hk = boardKeys.find((x) => x.keyIdx === hoveredKeyIdx);
               if (!hk) return null;
               const hcfg = keys[hk.keyIdx];
@@ -2142,13 +2179,6 @@ export const KeyboardVisual: React.FC<KeyboardVisualProps> = ({
                   ? activeLayout.keyByIdx.get(hcfg.socdPartnerIdx)
                   : undefined;
 
-              const centerX = (hk.x + hk.w / 2) * UNIT_PX;
-              const clampedX = Math.max(115, Math.min(boardW - 115, centerX));
-              const flipBelow = hk.y < 3.0;
-              const popupTop = flipBelow
-                ? (hk.y + hk.h) * UNIT_PX + 8
-                : hk.y * UNIT_PX - 10;
-
               const layerTitle =
                 activeLayer === 'base'
                   ? 'Base Layer'
@@ -2157,20 +2187,13 @@ export const KeyboardVisual: React.FC<KeyboardVisualProps> = ({
                     : 'Fn Layer 2';
 
               return (
-                <div
-                  style={{
-                    left: clampedX,
-                    top: popupTop,
-                    transform: flipBelow ? 'translate(-50%, 0)' : 'translate(-50%, -100%)',
-                  }}
-                  className="animate-tooltip-in pointer-events-none absolute z-40 w-56 rounded-xl border border-zinc-700/90 bg-[#0b0e15]/96 p-3 text-[11px] shadow-2xl shadow-black/80 backdrop-blur-md"
-                >
+                <KeyDetails anchor={hover.anchor}>
                   {/* Header: Physical Key */}
                   <div className="mb-2 flex items-center justify-between gap-2 border-b border-zinc-800/90 pb-1.5">
-                    <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] font-bold text-zinc-100">
+                    <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-xs font-bold text-zinc-100">
                       {physLbl}
                     </span>
-                    <span className="text-[10px] text-zinc-500">{layerTitle}</span>
+                    <span className="text-xs text-zinc-400">{layerTitle}</span>
                   </div>
 
                   {/* Assigned Action (Full Untruncated Name + Icon + Category Badge) */}
@@ -2184,16 +2207,16 @@ export const KeyboardVisual: React.FC<KeyboardVisualProps> = ({
                       return (
                         <div className="mb-2 space-y-1">
                           <div className="flex items-center justify-between gap-2">
-                            <span className="text-[10px] text-zinc-500">Mod-Tap (Base)</span>
-                            <span className="rounded border border-fuchsia-500/40 bg-fuchsia-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-fuchsia-300">
+                            <span className="text-xs text-zinc-400">Mod-Tap (Base)</span>
+                            <span className="rounded border border-fuchsia-500/40 bg-fuchsia-500/15 px-1.5 py-0.5 text-[11px] font-semibold text-fuchsia-300">
                               MT
                             </span>
                           </div>
-                          <div className="flex items-center justify-between text-[11px]">
+                          <div className="flex items-center justify-between text-[13px]">
                             <span className="text-zinc-400">Tap</span>
                             <span className="font-semibold text-sky-200">{tapMeta.fullName}</span>
                           </div>
-                          <div className="flex items-center justify-between text-[11px]">
+                          <div className="flex items-center justify-between text-[13px]">
                             <span className="text-zinc-400">Hold</span>
                             <span className="font-semibold text-fuchsia-200">{holdMeta.fullName}</span>
                           </div>
@@ -2203,21 +2226,16 @@ export const KeyboardVisual: React.FC<KeyboardVisualProps> = ({
                     const bCat = getKeycodeCategory(boundCode);
                     const bStyle = bCat !== 'none' ? FN_CATEGORY_STYLES[bCat] : null;
                     return (
-                      <div className="mb-2 space-y-1">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-[10px] text-zinc-500">{layerTitle}</span>
-                          {bStyle && activeLayer !== 'base' && (
-                            <span
-                              className={`rounded border px-1.5 py-0.5 text-[9px] font-semibold ${bStyle.badgeClass}`}
-                            >
-                              {bStyle.label}
-                            </span>
-                          )}
-                        </div>
+                      <div className="mb-2 flex items-center justify-between gap-2">
+                        {bStyle && activeLayer !== 'base' && (
+                          <span className={`shrink-0 rounded border px-1.5 py-0.5 text-[11px] font-semibold ${bStyle.badgeClass}`}>
+                            {bStyle.label}
+                          </span>
+                        )}
                         <div
                           className={`inline-flex items-center gap-1.5 font-semibold ${
                             boundCode === 0
-                              ? 'text-zinc-500'
+                              ? 'text-zinc-400'
                               : bStyle && activeLayer !== 'base'
                                 ? bStyle.textClass
                                 : 'text-sky-200'
@@ -2238,10 +2256,10 @@ export const KeyboardVisual: React.FC<KeyboardVisualProps> = ({
 
                   {/* Hall Actuation & Active Features */}
                   {hcfg && (
-                    <div className="space-y-1 border-t border-zinc-800/80 pt-1.5 text-[10px]">
+                    <div className="space-y-1 border-t border-zinc-800/80 pt-1.5 text-xs">
                       {isMechanicalSwitch(hcfg.switchTypeId) ? (
                         <div className="flex items-center justify-between">
-                          <span className="text-zinc-500">Switch Mode</span>
+                          <span className="text-zinc-400">Switch Mode</span>
                           <span className="font-mono font-semibold text-amber-300">
                             Mechanical (MX)
                           </span>
@@ -2249,7 +2267,7 @@ export const KeyboardVisual: React.FC<KeyboardVisualProps> = ({
                       ) : (
                         <>
                           <div className="flex items-center justify-between">
-                            <span className="text-zinc-500">Actuation</span>
+                            <span className="text-zinc-400">Actuation</span>
                             <span className="font-mono font-semibold text-amber-300">
                               {formatUnitsMm(hcfg.actuationUnits, false, unitsPerMm)} mm
                             </span>
@@ -2310,8 +2328,8 @@ export const KeyboardVisual: React.FC<KeyboardVisualProps> = ({
 
                   {/* Context-specific Footer (Per-Key RGB or Live ADC/Travel) */}
                   {activeTab === 'lighting' && hRgb && (
-                    <div className="mt-1.5 flex items-center justify-between border-t border-zinc-800/80 pt-1.5 text-[10px]">
-                      <span className="text-zinc-500">Per-Key RGB</span>
+                    <div className="mt-1.5 flex items-center justify-between border-t border-zinc-800/80 pt-1.5 text-xs">
+                      <span className="text-zinc-400">Per-Key RGB</span>
                       <span className="inline-flex items-center gap-1.5 font-mono text-zinc-200">
                         <span
                           className="h-2.5 w-2.5 rounded-full border border-white/25"
@@ -2322,15 +2340,15 @@ export const KeyboardVisual: React.FC<KeyboardVisualProps> = ({
                     </div>
                   )}
                   {(hTravel > 0 || hAdc !== undefined) && (
-                    <div className="mt-1.5 flex items-center justify-between border-t border-zinc-800/80 pt-1.5 font-mono text-[10px]">
-                      <span className="text-zinc-500">Live Sensor</span>
+                    <div className="mt-1.5 flex items-center justify-between border-t border-zinc-800/80 pt-1.5 font-mono text-xs">
+                      <span className="text-zinc-400">Live Sensor</span>
                       <span className="text-sky-300">
                         {formatUnitsMm(hTravel, false, unitsPerMm)}mm
                         {hAdc !== undefined ? ` · ADC ${hAdc}` : ''}
                       </span>
                     </div>
                   )}
-                </div>
+                </KeyDetails>
               );
             })()}
           </div>
