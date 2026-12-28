@@ -373,12 +373,14 @@ export class RongyuanConfigTransport implements KeyboardTransport {
 
   private async transactBatch(
     items: { cmd: number; args?: number[]; note?: string; waitMs?: number }[],
-    silent = false
+    silent = false,
+    signal?: AbortSignal
   ): Promise<Uint8Array[]> {
     if (items.length === 0) return [];
     return this.enqueue(async () => {
       if (!this.link.isOpen) throw new Error('Keyboard not connected');
 
+      signal?.throwIfAborted();
       if (this.link.transactFeatureBatch) {
         const packets = items.map((it) => buildRongyuanPacket(it.cmd, it.args ?? []));
         if (!silent && this.logListeners.size > 0) {
@@ -403,7 +405,8 @@ export class RongyuanConfigTransport implements KeyboardTransport {
             expectEchoCmd: expectEcho ? it.cmd : null,
           };
         });
-        const responses = await this.link.transactFeatureBatch(0, requests);
+        const responses = await this.link.transactFeatureBatch(0, requests, signal);
+        signal?.throwIfAborted();
         if (!silent && this.logListeners.size > 0) {
           for (let i = 0; i < items.length; i++) {
             const it = items[i];
@@ -692,7 +695,8 @@ export class RongyuanConfigTransport implements KeyboardTransport {
   async readKeymapLayer(
     profile: number,
     osMode: 'win' | 'mac',
-    layer: KeymapLayerId
+    layer: KeymapLayerId,
+    signal?: AbortSignal
   ): Promise<Record<number, number>> {
     if (layer === 'base') {
       const reqs = Array.from({ length: 8 }, (_, chunk) => ({
@@ -700,7 +704,7 @@ export class RongyuanConfigTransport implements KeyboardTransport {
         args: [profile & 3, 0xff, chunk, 0],
         note: `Get Base Keymap P${profile + 1} #${chunk}`,
       }));
-      const chunks = await this.transactBatch(reqs);
+      const chunks = await this.transactBatch(reqs, false, signal);
       return this.decodeKeymapChunks(chunks, this.defaultBaseMap);
     }
 
@@ -711,7 +715,7 @@ export class RongyuanConfigTransport implements KeyboardTransport {
       args: [osIdx, fnLayerIdx, 0xff, chunk],
       note: `Get ${osMode.toUpperCase()} Fn${fnLayerIdx + 1} #${chunk}`,
     }));
-    const chunks = await this.transactBatch(reqs);
+    const chunks = await this.transactBatch(reqs, false, signal);
     const defaults =
       fnLayerIdx === 0
         ? osMode === 'mac'
@@ -721,7 +725,8 @@ export class RongyuanConfigTransport implements KeyboardTransport {
     return this.decodeKeymapChunks(chunks, defaults);
   }
 
-  async readFullSnapshot(options?: { switching?: boolean }): Promise<KeyboardSnapshot> {
+  async readFullSnapshot(options?: { switching?: boolean; signal?: AbortSignal }): Promise<KeyboardSnapshot> {
+    const signal = options?.signal;
     const receiver = !this.isSimulator && getLinkConnectionType(this.link) === '24g';
     const lastWrite = this.lastWriteAt;
     if (!options?.switching) this.profileTables.clear();
@@ -733,7 +738,7 @@ export class RongyuanConfigTransport implements KeyboardTransport {
       { cmd: 0x85, note: 'Get Power / LED Flags' },
       { cmd: 0x89, note: 'Get System / Guard Settings' },
       { cmd: 0x87, note: 'Get RGB Settings' },
-    ]);
+    ], false, signal);
 
     const parsedVer = parseUsbVersionResponse(rVer);
     if (receiver && (!parsedVer.valid || parsedVer.devId !== this.profile.id || rProf[0] !== 0x84 ||
@@ -765,7 +770,7 @@ export class RongyuanConfigTransport implements KeyboardTransport {
     const cached = receiver && options?.switching ? this.profileTables.get(profile) : undefined;
     const reuse = cached && cached.firmware === parsedVer.fwVersionNum && cached.os === osMode &&
       Date.now() < cached.expires;
-    const tables = reuse ? structuredClone(cached.tables) : await this.readProfileTables(info, settings);
+    const tables = reuse ? structuredClone(cached.tables) : await this.readProfileTables(info, settings, signal);
 
     // Per-key custom RGB (GET_USERPIC = 0x8C, bulk flag 0xFF at args[1], 6 chunks = 384 bytes)
     const rgbPicReqs = Array.from({ length: 6 }, (_, c) => ({
@@ -773,7 +778,7 @@ export class RongyuanConfigTransport implements KeyboardTransport {
       args: [0, 0xff, c],
       note: `Get Per-Key RGB #${c}`,
     }));
-    const rgbPicChunks = await this.transactBatch(rgbPicReqs);
+    const rgbPicChunks = await this.transactBatch(rgbPicReqs, false, signal);
     if (receiver && (rgbPicChunks.length !== 6 || rgbPicChunks.some(page => page.length < 64))) {
       throw new Error('Incomplete wireless lighting data. Please try again.');
     }
@@ -810,7 +815,7 @@ export class RongyuanConfigTransport implements KeyboardTransport {
       // A shortcut during a long read can otherwise mix two profiles.
       // Use the normal queued read here. An opportunistic background poll
       // would skip a busy receiver and incorrectly abort a valid connection.
-      const [check] = await this.transactBatch([{ cmd: 0x84 }], true);
+      const [check] = await this.transactBatch([{ cmd: 0x84 }], true, signal);
       if (this.lastWriteAt !== lastWrite || check[0] !== 0x84 || check[1] !== profile) {
         this.profileTables.clear();
         throw new Error('Wireless profile changed during refresh. Please try again.');
@@ -829,7 +834,7 @@ export class RongyuanConfigTransport implements KeyboardTransport {
     };
   }
 
-  private async readProfileTables(info: DeviceInfo, { profile, osMode }: DeviceSettings) {
+  private async readProfileTables(info: DeviceInfo, { profile, osMode }: DeviceSettings, signal?: AbortSignal) {
     // Hall-effect tables (CMD 0xE5):
     // u16 LE (4 pages): 0x00 Actuation, 0x01 Release, 0x02 RT Press, 0x03 RT Release, 0x04 DKS Shallow, 0x06 Bottom DZ
     // u8 (2 pages): 0x05 MT Delay, 0x07 Mode+RT, 0x09 SOCD Partner, 0xFC Switch Type
@@ -849,7 +854,7 @@ export class RongyuanConfigTransport implements KeyboardTransport {
       }
     }
 
-    const hallRes = await this.transactBatch(hallReqs);
+    const hallRes = await this.transactBatch(hallReqs, false, signal);
     const u16Tables = new Map<number, Uint16Array>();
     let cursor = 0;
     for (const sub of u16Subs) {
@@ -881,6 +886,7 @@ export class RongyuanConfigTransport implements KeyboardTransport {
     if (this.profile.capabilities.classZ) {
       // class Z writes uint16 LE; read pages 0..3 safely
       for (let p = 0; p < 4; p++) {
+        signal?.throwIfAborted();
         try {
           const page = await this.transact(0xe5, [0xfb, 1, p], `Hall TopDZ(Z) p${p}`);
           for (let i = 0; i < 32; i++) {
@@ -894,6 +900,7 @@ export class RongyuanConfigTransport implements KeyboardTransport {
     } else {
       // Base class t: uint8 across 2 pages
       for (let p = 0; p < 2; p++) {
+        signal?.throwIfAborted();
         try {
           const page = await this.transact(0xe5, [0xfb, 1, p], `Hall TopDZ p${p}`);
           for (let i = 0; i < 64; i++) {
@@ -925,12 +932,13 @@ export class RongyuanConfigTransport implements KeyboardTransport {
           args: [0x0a, 1, p],
           note: `Hall DKS Bulk p${p}`,
         }));
-        const dksPages = await this.transactBatch(dksReqs);
+        const dksPages = await this.transactBatch(dksReqs, false, signal);
         dksBulk = new Uint8Array(512);
         for (let p = 0; p < 8; p++) {
           dksBulk.set(dksPages[p].subarray(0, 64), p * 64);
         }
       } catch {
+        signal?.throwIfAborted();
         dksBulk = null;
       }
     }
@@ -985,9 +993,9 @@ export class RongyuanConfigTransport implements KeyboardTransport {
     // Keymaps (Base + Fn1 + optional Fn2)
     const fnLayerCount = info.capabilities?.fnLayerCount ?? 2;
     const [baseMap, fn1Map, fn2Map] = await Promise.all([
-      this.readKeymapLayer(profile, osMode, 'base'),
-      this.readKeymapLayer(profile, osMode, 'fn1'),
-      fnLayerCount >= 2 ? this.readKeymapLayer(profile, osMode, 'fn2') : Promise.resolve({}),
+      this.readKeymapLayer(profile, osMode, 'base', signal),
+      this.readKeymapLayer(profile, osMode, 'fn1', signal),
+      fnLayerCount >= 2 ? this.readKeymapLayer(profile, osMode, 'fn2', signal) : Promise.resolve({}),
     ]);
 
     // Conditionally read DKS / Mod-Tap action sub-layers 1..3 via 0x8A
@@ -999,7 +1007,7 @@ export class RongyuanConfigTransport implements KeyboardTransport {
         args: [profile & 3, 0xff, chunk, subLayer],
         note: `Get Action Slot S${subLayer} P${profile + 1} #${chunk}`,
       }));
-      const chunks = await this.transactBatch(reqs);
+      const chunks = await this.transactBatch(reqs, false, signal);
       return this.decodeKeymapChunks(chunks);
     };
     const [slot1Map, slot2Map, slot3Map] = await Promise.all([
@@ -1224,7 +1232,7 @@ export class RongyuanConfigTransport implements KeyboardTransport {
   }
 
   async writePerKeyRgb(
-    colors: Record<number, RgbColor>, slot = 0, beforeCommit?: () => Promise<void>
+    colors: Record<number, RgbColor>, slot = 0, beforeCommit?: () => Promise<void>, signal?: AbortSignal
   ): Promise<void> {
     // Read-modify-write on GET_USERPIC (0x8C, bulk flag 0xFF at args[1]) so unmapped LEDs are preserved
     const readReqs = Array.from({ length: 6 }, (_, c) => ({
@@ -1232,7 +1240,8 @@ export class RongyuanConfigTransport implements KeyboardTransport {
       args: [slot & 3, 0xff, c],
       note: `RMW Read Per-Key RGB #${c}`,
     }));
-    const existing = await this.transactBatch(readReqs);
+    // Only the read can be cancelled. Once started, finish all seven write packets.
+    const existing = await this.transactBatch(readReqs, false, signal);
     if (existing.length !== 6 || existing.some(page => page.length < 64)) {
       throw new Error('Incomplete per-key lighting data. Please try again.');
     }

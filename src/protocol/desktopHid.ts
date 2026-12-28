@@ -1303,7 +1303,8 @@ export interface HidLink {
   ): Promise<Uint8Array>;
   transactFeatureBatch?(
     reportId: number,
-    requests: HidTransactRequest[]
+    requests: HidTransactRequest[],
+    signal?: AbortSignal
   ): Promise<Uint8Array[]>;
   sendFeatureBatch?(
     reportId: number,

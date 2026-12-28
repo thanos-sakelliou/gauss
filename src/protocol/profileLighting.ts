@@ -70,14 +70,20 @@ export async function restoreProfileLighting(
   transport: KeyboardTransport,
   current: KeyboardSnapshot,
   saved: Lighting,
-  beforeCommit?: () => Promise<void>
+  beforeCommit?: () => Promise<void>,
+  signal?: AbortSignal
 ): Promise<KeyboardSnapshot> {
+  const guard = signal ? async () => {
+    signal.throwIfAborted();
+    await beforeCommit?.();
+    signal.throwIfAborted();
+  } : beforeCommit;
   const { capabilities } = current.info;
   const { ledPowerOff, rgb } = saved;
   let { perKeyRgb, sideRgb } = current;
   if (rgb.mode === 13 && capabilities?.supportsPerKeyRgb === false) return current;
   if (current.settings.ledPowerOff !== ledPowerOff) {
-    await beforeCommit?.();
+    await guard?.();
     await transport.setPowerFlags(ledPowerOff, current.settings.winLock);
   }
   // Returning from an effect to the same M1 picture needs only a mode
@@ -95,15 +101,16 @@ export async function restoreProfileLighting(
     for (const key of Object.keys(perKeyRgb).map(Number)) {
       if (saved.perKeyRgb[key]) perKeyRgb[key] = saved.perKeyRgb[key];
     }
-    await transport.writePerKeyRgb(beforeCommit ? saved.perKeyRgb : perKeyRgb, 0, beforeCommit);
+    await transport.writePerKeyRgb(beforeCommit ? saved.perKeyRgb : perKeyRgb, 0, guard, signal);
   }
   if (rgbSettingsDiffer(current.rgb, rgb)) {
-    await beforeCommit?.();
+    await guard?.();
     await transport.setRgb(rgb);
   }
   if (capabilities?.supportsSideLed && transport.setSideRgb && sideRgb && saved.sideRgb &&
       rgbSettingsDiffer(sideRgb, saved.sideRgb)) {
     sideRgb = saved.sideRgb;
+    signal?.throwIfAborted();
     await transport.setSideRgb(sideRgb);
   }
   return { ...current, rgb, perKeyRgb, sideRgb, settings: { ...current.settings, ledPowerOff } };

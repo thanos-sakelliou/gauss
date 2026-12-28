@@ -446,10 +446,13 @@ export class DongleHidLink implements HidLink, WirelessBatterySource {
 
   async transactFeatureBatch(
     reportId: number,
-    requests: HidTransactRequest[]
+    requests: HidTransactRequest[],
+    signal?: AbortSignal
   ): Promise<Uint8Array[]> {
     const out: Uint8Array[] = [];
     for (const req of requests) {
+      // Finish the outstanding receiver transaction before abandoning a stale read.
+      signal?.throwIfAborted();
       out.push(
         await this.transactFeatureReport(reportId, req.data, req.waitMs, req.expectEchoCmd)
       );

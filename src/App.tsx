@@ -261,6 +261,7 @@ import type {
 
 const GAMEPAD_STORE_STORAGE_KEY = 'gauss-gamepad-store-v2';
 const AUTO_PROFILE_STORAGE_KEY = 'gauss-auto-profile-v1';
+const PROFILE_READ_SUPERSEDED = Symbol('profile read superseded');
 
 function makeDefaultAutoProfileConfig(): AutoProfileConfig {
   return {
@@ -1137,6 +1138,7 @@ function GaussApp() {
   // A second shortcut can return to the original slot while its replacement
   // is still loading. Reconcile any early lighting write on the next poll.
   const pendingLightingRef = useRef<number | null>(null);
+  const profileReadRef = useRef<{ slot: number; controller: AbortController } | null>(null);
 
   const setLightingStore = (next: ProfileLighting) => {
     lightingRef.current = next;
@@ -1166,7 +1168,8 @@ function GaussApp() {
   };
 
   const applySlotLighting = async (
-    tr: KeyboardTransport, current: KeyboardSnapshot, beforeCommit?: () => Promise<void>
+    tr: KeyboardTransport, current: KeyboardSnapshot, beforeCommit?: () => Promise<void>,
+    signal?: AbortSignal
   ) => {
     const slot = current.settings.profile;
     const saved = lightingRef.current.slots[slot];
@@ -1191,15 +1194,17 @@ function GaussApp() {
           };
         }
         // An animation pauses the indicator. Keep this slot's paint for a switch back to Custom.
-        const restored = await restoreProfileLighting(tr, current, target, beforeCommit);
+        const restored = await restoreProfileLighting(tr, current, target, beforeCommit, signal);
+        signal?.throwIfAborted();
         if (!beforeCommit) commitProfileIndicator(() => next);
         return restored;
       }
-      return await restoreProfileLighting(tr, current, saved, beforeCommit);
+      return await restoreProfileLighting(tr, current, saved, beforeCommit, signal);
     } catch (err) {
+      signal?.throwIfAborted();
       if (beforeCommit) throw err;
       setError(`Could not restore P${slot + 1} lighting: ${err instanceof Error ? err.message : err}`);
-      return tr.readFullSnapshot().catch(() => current);
+      return tr.readFullSnapshot({ signal }).catch(() => current);
     }
   };
 
@@ -1227,7 +1232,8 @@ function GaussApp() {
   // Restore lighting first, using the last known shortcut locations just like
   // the tray. Reconcile with the new profile's actual keymap after the refresh.
   const restoreSwitchLighting = async (
-    tr: KeyboardTransport, slot: number, delta?: HardwareStateDelta | null, manual = false
+    tr: KeyboardTransport, slot: number, delta?: HardwareStateDelta | null, manual = false,
+    signal?: AbortSignal
   ) => {
     const prev = snapshotRef.current;
     const store = lightingRef.current;
@@ -1235,17 +1241,22 @@ function GaussApp() {
         !store.enabled || !store.slots[slot]) return false;
     if (delta && delta.profile !== slot) return false;
     const state = delta ?? await tr.readSwitchLighting?.();
+    signal?.throwIfAborted();
     if (!state) return false;
     const confirmSlot = async () => {
       if (await tr.pollProfileSilent?.(true) !== slot || tr !== transportRef.current ||
           !tr.isConnected || lightingRef.current !== store || (!manual && busyRef.current)) {
         throw new Error('Profile changed during lighting restore. Gauss will check again.');
       }
+      signal?.throwIfAborted();
+      // Power, per-key colors and mode may be separate writes. Remember
+      // even a partial restore if another shortcut arrives between them.
+      pendingLightingRef.current = slot;
     };
     const { rgb, ...settings } = state;
     await applySlotLighting(tr, {
       ...prev, rgb, sideRgb: undefined, settings: { ...prev.settings, ...settings, profile: slot },
-    }, confirmSlot);
+    }, confirmSlot, signal);
     pendingLightingRef.current = slot;
     return true;
   };
@@ -1256,24 +1267,37 @@ function GaussApp() {
   ) => {
     const previous = snapshotRef.current;
     const wireless = previous?.info.connectionType === '24g' && !transport.isSimulator;
-    if (wireless && requestedSlot !== undefined && transport.pollProfileSilent) {
-      const confirmed = await transport.pollProfileSilent(true);
-      if (confirmed === requestedSlot) setConfirmedProfile(confirmed);
-    }
     const target = requestedSlot ?? observedSlot;
-    const early = target !== undefined && (observedSlot !== undefined || target !== previous?.settings.profile) &&
-      await restoreSwitchLighting(transport, target, delta, requestedSlot !== undefined);
-    const current = await transport.readFullSnapshot({ switching: true });
-    const slot = current.settings.profile;
-    if (transport === transportRef.current && pendingLightingRef.current === slot) pendingLightingRef.current = null;
-    if (
-      transport !== transportRef.current || !transport.isConnected ||
-      previous?.info.deviceId !== current.info.deviceId || (!early && previous.settings.profile === slot) ||
-      (requestedSlot === undefined ? busyRef.current : requestedSlot !== slot)
-    ) return current;
-    const synced = await applySlotLighting(transport, current);
-    pendingLightingRef.current = null;
-    return synced;
+    const slot = target ?? pendingLightingRef.current;
+    const read = wireless && previous.info.deviceId === 4212 && slot != null
+      ? { slot, controller: new AbortController() } : null;
+    const signal = read?.controller.signal;
+    if (read) profileReadRef.current = read;
+    try {
+      if (wireless && requestedSlot !== undefined && transport.pollProfileSilent) {
+        const confirmed = await transport.pollProfileSilent(true);
+        signal?.throwIfAborted();
+        if (confirmed === requestedSlot) setConfirmedProfile(confirmed);
+      }
+      const early = target !== undefined && (observedSlot !== undefined || target !== previous?.settings.profile) &&
+        await restoreSwitchLighting(transport, target, delta, requestedSlot !== undefined, signal);
+      signal?.throwIfAborted();
+      const current = await transport.readFullSnapshot({ switching: true, signal });
+      signal?.throwIfAborted();
+      const active = current.settings.profile;
+      if (
+        transport !== transportRef.current || !transport.isConnected ||
+        previous?.info.deviceId !== current.info.deviceId ||
+        (requestedSlot === undefined ? busyRef.current : requestedSlot !== active)
+      ) return current;
+      if (!early && previous.settings.profile === active && pendingLightingRef.current === null) return current;
+      const synced = await applySlotLighting(transport, current, undefined, signal);
+      signal?.throwIfAborted();
+      pendingLightingRef.current = null;
+      return synced;
+    } finally {
+      if (read && profileReadRef.current === read) profileReadRef.current = null;
+    }
   };
 
   const connectWith = async (transport: KeyboardTransport) => {
@@ -2212,6 +2236,7 @@ function GaussApp() {
       }
       flashStatus(`Switched to ${label}`);
     } catch (err) {
+      if (err === PROFILE_READ_SUPERSEDED) return;
       if (opts?.fromAutoSwitch && snapshotRef.current) {
         void syncAutoProfileActiveProfile(snapshotRef.current.settings.profile, false);
       }
@@ -3313,6 +3338,9 @@ function GaussApp() {
     if (!snapshot || transportRef.current?.isSimulator) return;
     let inFlight = false;
     let notice: number | null = null;
+    let retries = 0;
+    let disposed = false;
+    let showingProfile = false;
     let settleTimer: number | undefined;
     const connection = snapshot.info.connectionType ?? 'usb';
     const period = profileLighting && transportRef.current?.pollProfileSilent
@@ -3322,11 +3350,25 @@ function GaussApp() {
     let retryAfter = 0;
     let verifiedUntil = 0;
     let lastCheck = 0;
+    const scheduleNotice = (slot: number) => {
+      notice = slot;
+      window.clearTimeout(settleTimer);
+      settleTimer = window.setTimeout(() => {
+        settleTimer = undefined;
+        if (notice === null) return;
+        // A switch started in the editor can still be finishing a write.
+        if (busyRef.current && profileReadRef.current?.controller.signal.aborted) {
+          scheduleNotice(notice);
+          return;
+        }
+        void pollOnce();
+      }, 85);
+    };
     const pollOnce = async (slotOnly = false) => {
       const tr = transportRef.current;
       const cur = snapshotRef.current;
       if (
-        inFlight ||
+        disposed || inFlight ||
         !tr?.isConnected ||
         tr.isSimulator ||
         !cur ||
@@ -3337,18 +3379,28 @@ function GaussApp() {
         return;
       }
       const expected = notice;
-      const background = expected !== null || slotOnly || document.hidden || !document.hasFocus();
+      // The full foreground poll has a post-write cooldown. On return from
+      // a hidden M1 switch, verify the deferred slot directly instead.
+      const resuming = deferredSlot !== null && !document.hidden && cur.info.deviceId === 4212;
+      const background = resuming || expected !== null || slotOnly || document.hidden || !document.hasFocus();
       if (background && ((!lightingRef.current.enabled && expected === null) || !tr.pollProfileSilent)) return;
       const now = Date.now();
       if (expected === null && background &&
-          (now < retryAfter || (now < verifiedUntil && now - lastCheck < 1000))) return;
+          (now < retryAfter || (!resuming && now < verifiedUntil && now - lastCheck < 1000))) return;
       notice = null;
       lastCheck = now;
       inFlight = true;
-      let showingProfile = false;
       try {
         const delta = background ? null : await tr.pollHardwareStateSilent();
-        const profile = background ? await tr.pollProfileSilent?.(expected !== null) : delta?.profile;
+        const profile = background ? await tr.pollProfileSilent?.(resuming || expected !== null) : delta?.profile;
+        if (disposed || notice !== null) return;
+        // A notification can race the receiver's active-slot readback.
+        // Retry once, then trust the device and leave normal polling in place.
+        if (expected !== null && expected !== profile && retries > 0) {
+          retries--;
+          scheduleNotice(expected);
+          return;
+        }
         if (profile == null) {
           if (background && connection === '24g') retryAfter = Date.now() + (expected === null ? 1000 : 150);
           return;
@@ -3358,12 +3410,16 @@ function GaussApp() {
         if (expected !== null) verifiedUntil = expected === profile ? Date.now() + 30_000 : 0;
         if (tr !== transportRef.current || !snapshotRef.current || busyRef.current) return;
         const prev = snapshotRef.current;
+        const needsRestore = pendingLightingRef.current !== null && pendingLightingRef.current !== profile;
         if (document.hidden && connection === '24g' && lightingRef.current.enabled) {
           // A hidden editor can defer the heavy keymap read until it is visible.
-          if (deferredSlot === profile) return;
-          if (profile !== (deferredSlot ?? prev.settings.profile) && lightingRef.current.slots[profile]) {
+          if (deferredSlot === profile && !needsRestore) return;
+          if ((profile !== (deferredSlot ?? prev.settings.profile) || needsRestore) && lightingRef.current.slots[profile]) {
             if (await restoreSwitchLighting(tr, profile, delta)) {
               deferredSlot = profile;
+              if (cur.info.deviceId === 4212 && !document.hidden && notice === null && !disposed) {
+                scheduleNotice(profile);
+              }
               void syncAutoProfileActiveProfile(profile, true);
               applyGamepadForProfileRef.current(profile, { reason: 'switch' });
             }
@@ -3371,7 +3427,6 @@ function GaussApp() {
           }
         }
 
-        const needsRestore = pendingLightingRef.current !== null && pendingLightingRef.current !== profile;
         if (profile !== prev.settings.profile || deferredSlot !== null || needsRestore) {
           const pending = profile === deferredSlot && !needsRestore ? undefined : profile;
           if (connection === '24g') {
@@ -3379,7 +3434,7 @@ function GaussApp() {
             setConfirmedProfile(profile);
           }
           const refreshed = await readSwitchedProfile(tr, undefined, pending, delta);
-          if (tr !== transportRef.current || !tr.isConnected || busyRef.current) return;
+          if (disposed || tr !== transportRef.current || !tr.isConnected || busyRef.current) return;
           const alreadySwitched = deferredSlot === refreshed.settings.profile;
           deferredSlot = null;
           hydratedDksKeysRef.current.clear();
@@ -3388,6 +3443,7 @@ function GaussApp() {
               hydratedDksKeysRef.current.add(`${refreshed.settings.profile}:${cfg.keyIdx}`);
             }
           }
+          snapshotRef.current = refreshed;
           setSnapshot(refreshed);
           setActiveLayer('base');
           if (!alreadySwitched) {
@@ -3465,11 +3521,21 @@ function GaussApp() {
           }
         }
       } catch {
-        // A wireless keyboard may go to sleep during a multi-page refresh.
-        // Leave the previous snapshot in place until the next successful read.
+        // Preserve the last complete snapshot during a switch or receiver timeout.
+        if (!disposed && notice === null && expected !== null && retries > 0) {
+          retries--;
+          scheduleNotice(expected);
+        }
       } finally {
-        if (showingProfile) setConfirmedProfile(null);
+        // Keep edits locked across consecutive shortcuts until readback settles.
+        if (showingProfile && notice === null) {
+          showingProfile = false;
+          setConfirmedProfile(null);
+        }
         inFlight = false;
+        // If the settle timer expired during a read, drain the latest notice
+        // now instead of waiting for the next periodic check.
+        if (!disposed && notice !== null && settleTimer === undefined) void pollOnce();
       }
     };
     // Only the slot needs fast polling. Keep the full foreground check at 1 Hz.
@@ -3479,18 +3545,23 @@ function GaussApp() {
       void pollOnce(tick !== 0);
     }, period);
     receiverNoticeRef.current = (slot) => {
-      // Collapse bursts and let the onboard profile switch settle.
-      notice = slot;
-      window.clearTimeout(settleTimer);
-      settleTimer = window.setTimeout(() => {
-        if (notice !== null) void pollOnce();
-      }, 85);
+      const read = profileReadRef.current;
+      if (read && read.slot === slot && !read.controller.signal.aborted) return;
+      read?.controller.abort(PROFILE_READ_SUPERSEDED);
+      verifiedUntil = 0;
+      retries = 1;
+      scheduleNotice(slot);
     };
     const onFocus = () => {
       void pollOnce();
     };
     window.addEventListener('focus', onFocus);
     return () => {
+      disposed = true;
+      if (showingProfile) {
+        showingProfile = false;
+        setConfirmedProfile(null);
+      }
       receiverNoticeRef.current = null;
       window.clearTimeout(settleTimer);
       window.clearInterval(id);

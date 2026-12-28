@@ -248,7 +248,7 @@ export interface KeyboardTransport {
   readonly isSimulator: boolean;
   connect(): Promise<DeviceInfo>;
   disconnect(): Promise<void>;
-  readFullSnapshot(options?: { switching?: boolean }): Promise<KeyboardSnapshot>;
+  readFullSnapshot(options?: { switching?: boolean; signal?: AbortSignal }): Promise<KeyboardSnapshot>;
   /** Lightweight silent poll over config interface (0x84/0x85/0x89/0x87) to detect onboard Fn/hotkey changes */
   pollHardwareStateSilent(): Promise<HardwareStateDelta | null>;
   /** After a slot change, only power and RGB are needed before the full refresh. */
@@ -264,7 +264,9 @@ export interface KeyboardTransport {
   setRgb(rgb: RgbSettings): Promise<void>;
   setSideRgb?(rgb: RgbSettings): Promise<void>;
   /** During an early lighting restore, check the active profile after reading the current picture. */
-  writePerKeyRgb(colors: Record<number, RgbColor>, slot?: number, beforeCommit?: () => Promise<void>): Promise<void>;
+  writePerKeyRgb(
+    colors: Record<number, RgbColor>, slot?: number, beforeCommit?: () => Promise<void>, signal?: AbortSignal
+  ): Promise<void>;
 
   // Onboard TFT/OLED screen controls (optional, only on boards with capabilities.screen)
   syncScreenClock?(): Promise<void>;
