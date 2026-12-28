@@ -32,7 +32,7 @@ Thank you for helping test **Gauss** on your keyboard! Currently only the **Akko
 
 ### Phase 2 — Safe, Reversible Writes
 - [ ] **Profile Switching:** Switch between onboard profiles (`P1` ↔ `P2`…`P4`) and verify the keyboard switches and reads back correctly.
-- [ ] **Desktop zoom** — On the connection screen and in the editor, try Ctrl +, Ctrl -, Ctrl 0 and the title bar controls. Check the numpad and the 80% and 200% limits. At 125% or above, check that the keyboard and settings can both be reached. Close and reopen the editor and verify the scale is retained. The tray and OSD should keep their original size.
+- [ ] **Desktop zoom** — On the connection screen and in the editor, try Ctrl +, Ctrl -, Ctrl 0 and the title bar controls. Check the numpad and the 80% and 200% limits. At 125%–200%, check that the keyboard and settings can both be reached. Check the actuation and Rapid Trigger values together on a key. Hover the corner keys and each knob action and verify the details are legible and stay in the window. Close and reopen the editor and verify the scale is retained. The tray and OSD should keep their original size.
 - [ ] **Main RGB:** Change effect, brightness, speed, and color — verify speed and brightness aren't swapped and white/colors look right.
 - [ ] **Per-Key RGB:** Paint a few keys (left-click paint, right-click erase) and confirm the exact physical keys light up.
 - [ ] **Side LED Strip *(if equipped)*:** Change mode, brightness, and color and confirm the side lightbars update.

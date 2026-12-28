@@ -7547,6 +7547,7 @@ function GaussApp() {
                   />
                 ) : (
                   <KeyboardVisual
+                    desktopZoom={isDesktop && !zoom.failed ? zoom.percent / 100 : 1}
                     activeTab={activeTab}
                     activeLayer={visualLayer}
                     advSubTab={advSubTab}
