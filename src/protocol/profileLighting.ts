@@ -80,8 +80,17 @@ export async function restoreProfileLighting(
     await beforeCommit?.();
     await transport.setPowerFlags(ledPowerOff, current.settings.winLock);
   }
+  // Returning from an effect to the same M1 picture needs only a mode
+  // change up front. The full refresh still reconciles the actual LEDs.
+  const reusePicture = beforeCommit && rgb.mode === 13 && current.info.deviceId === 4212 &&
+    current.info.connectionType === '24g' && current.rgb.mode !== 13 &&
+    Object.keys(saved.perKeyRgb).length > 0 &&
+    Object.entries(saved.perKeyRgb).every(([key, color]) => {
+      const known = perKeyRgb[Number(key)];
+      return known && known.r === color.r && known.g === color.g && known.b === color.b;
+    });
   // Gauss reads picture 0. Leave the other onboard pictures intact.
-  if (rgb.mode === 13 && rgb.direction === 0 && (beforeCommit || colorsDiffer(perKeyRgb, saved.perKeyRgb))) {
+  if (rgb.mode === 13 && rgb.direction === 0 && !reusePicture && (beforeCommit || colorsDiffer(perKeyRgb, saved.perKeyRgb))) {
     perKeyRgb = { ...current.perKeyRgb };
     for (const key of Object.keys(perKeyRgb).map(Number)) {
       if (saved.perKeyRgb[key]) perKeyRgb[key] = saved.perKeyRgb[key];

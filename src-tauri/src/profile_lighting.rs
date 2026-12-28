@@ -25,7 +25,7 @@ struct Store {
     slots: HashMap<u8, Slot>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 struct Color {
     r: u8,
     g: u8,
@@ -82,15 +82,31 @@ const IDLE: Duration = Duration::from_millis(500);
 const USB: Duration = Duration::from_millis(100);
 const RECEIVER: Duration = Duration::from_millis(250);
 
+// Route notifications and fallback reads through one worker. A burst only
+// needs one wakeup: the receiver will report the latest slot.
+static WATCHER: std::sync::OnceLock<thread::Thread> = std::sync::OnceLock::new();
+static LAST_NOTICE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+fn receiver_period(id: u32, last_notice: Option<Duration>) -> Duration {
+    if id == 4212 && last_notice.is_some_and(|age| age < Duration::from_secs(30)) {
+        Duration::from_secs(1)
+    } else {
+        RECEIVER
+    }
+}
+
 pub fn watch_background(check: impl Fn(u32, &mut Duration) + Send + 'static) {
-    thread::spawn(move || loop {
-        let tick = std::time::Instant::now();
-        let id = WATCH_DEVICE.load(Ordering::Relaxed);
-        let mut period = IDLE;
-        if id != 0 {
-            check(id, &mut period);
+    thread::spawn(move || {
+        let _ = WATCHER.set(thread::current());
+        loop {
+            let tick = std::time::Instant::now();
+            let id = WATCH_DEVICE.load(Ordering::Relaxed);
+            let mut period = IDLE;
+            if id != 0 {
+                check(id, &mut period);
+            }
+            thread::park_timeout(period.checked_sub(tick.elapsed()).unwrap_or(period));
         }
-        thread::sleep(period.checked_sub(tick.elapsed()).unwrap_or(period));
     });
 }
 
@@ -145,6 +161,21 @@ fn receiver_ready(status: &[u8]) -> bool {
 }
 
 impl LightingHid {
+    pub fn wake_receiver_watcher(&self) -> bool {
+        let Some(worker) = WATCHER.get() else { return false };
+        if WATCH_DEVICE.load(Ordering::Relaxed) != 4212
+            || self.lighting_device() != (4212, false)
+            || self.connection_type() != "24g"
+        {
+            return false;
+        }
+        if let Ok(mut last) = LAST_NOTICE.lock() {
+            *last = Some(std::time::Instant::now());
+        }
+        worker.unpark();
+        true
+    }
+
     pub fn background_profile_change(
         &self,
         id: u32,
@@ -178,7 +209,12 @@ impl LightingHid {
             return None;
         }
         if matches!(reply.as_slice(), [0x84, 0..=3, ..]) {
-            *period = if link == "usb" { USB } else { RECEIVER };
+            *period = if link == "usb" {
+                USB
+            } else {
+                let age = LAST_NOTICE.lock().ok().and_then(|t| t.map(|time| time.elapsed()));
+                receiver_period(id, age)
+            };
         }
         changed_slot(&reply, previous)
     }
@@ -261,6 +297,20 @@ impl LightingHid {
             }
             self.send_framed_cmd(&packet)?;
         }
+        let restore_effect = |cmd, args: [u8; 7]| -> Result<(), String> {
+            if read(cmd | 0x80, &[])?[1..8] != args && active()? {
+                self.send_framed_cmd(&rgb_packet(cmd, &args))?;
+            }
+            Ok(())
+        };
+        // If every slot shares the same picture, switch back to it before the
+        // six-page read. Still verify and repair external changes afterwards.
+        let mode_first = wireless && id == 4212 && indicator.is_none()
+            && wire[0] == 13 && wire[3] >> 4 == 0 && !slot.per_key_rgb.is_empty()
+            && store.slots.values().all(|other| other.per_key_rgb == slot.per_key_rgb);
+        if mode_first {
+            restore_effect(0x07, wire)?;
+        }
         if wire[0] == 13 && wire[3] >> 4 == 0 {
             let mut colors = [[0; 3]; 128];
             let mut bytes = [0u8; 384];
@@ -287,12 +337,11 @@ impl LightingHid {
                 self.write_per_key_rgb(&colors)?;
             }
         }
-        for (cmd, value) in [(0x07, Some(wire)), (0x08, slot.side_wire)] {
-            if let Some(args) = value {
-                if read(cmd | 0x80, &[])?[1..8] != args && active()? {
-                    self.send_framed_cmd(&rgb_packet(cmd, &args))?;
-                }
-            }
+        if !mode_first {
+            restore_effect(0x07, wire)?;
+        }
+        if let Some(side) = slot.side_wire {
+            restore_effect(0x08, side)?;
         }
         Ok(true)
     }
@@ -312,6 +361,14 @@ mod tests {
             status[index] = value;
             assert!(!receiver_ready(&status));
         }
+    }
+
+    #[test]
+    fn fallback_only_slows_for_recent_m1_notices() {
+        assert_eq!(receiver_period(4212, Some(Duration::ZERO)), Duration::from_secs(1));
+        assert_eq!(receiver_period(4212, Some(Duration::from_secs(30))), RECEIVER);
+        assert_eq!(receiver_period(4212, None), RECEIVER);
+        assert_eq!(receiver_period(3429, Some(Duration::ZERO)), RECEIVER);
     }
 
     #[test]

@@ -83,7 +83,7 @@ export interface RecognizedDevice {
  */
 export function createConfigurableWebHidLink(
   defaultFilters: HidVidPidFilter[]
-): HidLink {
+): HidLink & { attachProfileInput(devId: number): Promise<void> } {
   let configDev: HIDDevice | null = null;
   let telemetryDev: HIDDevice | null = null;
   let boundInputHandler: ((ev: HIDInputReportEvent) => void) | null = null;
@@ -92,7 +92,7 @@ export function createConfigurableWebHidLink(
   let rawInputHandler: ((reportId: number, bytes: Uint8Array) => void) | null = null;
   let detectedConnectionType: ConnectionType = 'usb';
 
-  const attachTelemetry = async (tel: HIDDevice): Promise<boolean> => {
+  const attachTelemetry = async (tel: HIDDevice, profilesOnly = false): Promise<boolean> => {
     try {
       if (!tel.opened) await tel.open();
       if (telemetryDev && boundInputHandler) {
@@ -102,6 +102,10 @@ export function createConfigurableWebHidLink(
       boundInputHandler = (ev: HIDInputReportEvent) => {
         if (ev.reportId !== TELEMETRY_REPORT_ID) return;
         const bytes = new Uint8Array(ev.data.buffer, ev.data.byteOffset, ev.data.byteLength);
+        if (profilesOnly) {
+          if (bytes.length >= 2 && bytes[0] === 1 && bytes[1] < 4) reportHandler(bytes.slice(0, 2));
+          return;
+        }
         reportHandler(bytes);
       };
       tel.addEventListener('inputreport', boundInputHandler);
@@ -120,7 +124,7 @@ export function createConfigurableWebHidLink(
       return configDev?.productName ?? '';
     },
     get hasTelemetry() {
-      return telemetryDev !== null && telemetryDev.opened;
+      return detectedConnectionType === 'usb' && telemetryDev !== null && telemetryDev.opened;
     },
     get vid() {
       return configDev?.vendorId;
@@ -233,6 +237,21 @@ export function createConfigurableWebHidLink(
         cfg.addEventListener('inputreport', boundConfigInputHandler);
       } else if (tel) {
         await attachTelemetry(tel);
+      }
+    },
+
+    async attachProfileInput(devId) {
+      // Only use already granted collections. No extra picker or travel stream.
+      const cfg = configDev;
+      if (!cfg || detectedConnectionType !== '24g' || devId !== 4212 ||
+          cfg.vendorId !== 0x3151 || cfg.productId !== 0x5038) return;
+      const matching = (await navigator.hid.getDevices()).filter(d =>
+        d.vendorId === cfg.vendorId && d.productId === cfg.productId);
+      const withUsage = (usage: number) => matching.filter(d => d.collections.some(c =>
+        c.usagePage === CONFIG_USAGE_PAGE && c.usage === usage));
+      const inputs = withUsage(TELEMETRY_USAGE);
+      if (withUsage(CONFIG_USAGE).length === 1 && inputs.length === 1 && configDev === cfg) {
+        await attachTelemetry(inputs[0], true);
       }
     },
 
@@ -620,6 +639,7 @@ export async function connectKeyboardAuto(
   };
 
   let link: HidLink;
+  let webLink: ReturnType<typeof createConfigurableWebHidLink> | undefined;
   if (isTauriDesktop()) {
     const active = opts?.resumeDevice;
     const resume = active && active.path === opts?.targetPath && allowedDevIds.includes(active.devId) &&
@@ -627,9 +647,12 @@ export async function connectKeyboardAuto(
     link = createTauriHidLink(TELEMETRY_REPORT_ID, openOpts, resume);
   } else {
     const useHelper = isHelperConnected() || (await probeHelper(250));
-    link = useHelper
-      ? createHelperHidLink(TELEMETRY_REPORT_ID, openOpts)
-      : createConfigurableWebHidLink(filters);
+    if (useHelper) {
+      link = createHelperHidLink(TELEMETRY_REPORT_ID, openOpts);
+    } else {
+      webLink = createConfigurableWebHidLink(filters);
+      link = webLink;
+    }
   }
 
   await link.open(() => {}, openOpts);
@@ -675,6 +698,7 @@ export async function connectKeyboardAuto(
             updatedAt: Date.now(),
           }
         : null);
+    if (probe.legacyFbMode || !probe.isDongle) webLink = undefined;
     const dongleLink = new DongleHidLink(link, {
       legacyFbMode: probe.legacyFbMode,
       initialBattery,
@@ -704,6 +728,9 @@ export async function connectKeyboardAuto(
   if (profile) {
     if (profile.capabilities.yc500) {
       return new Yc3121ConfigTransport(profile, link);
+    }
+    if (webLink && linkConn === '24g') {
+      await webLink.attachProfileInput(devId).catch(() => {});
     }
     return new RongyuanConfigTransport(profile, link);
   }

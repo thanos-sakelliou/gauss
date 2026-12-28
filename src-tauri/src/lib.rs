@@ -1960,7 +1960,9 @@ pub fn run() {
             {
                 let hw_handle = app.handle().clone();
                 app.state::<HidState>().set_on_hardware_profile(std::sync::Arc::new(move |p| {
-                    handle_hardware_profile_switched(&hw_handle, p);
+                    if !hw_handle.state::<HidState>().wake_receiver_watcher() {
+                        handle_hardware_profile_switched(&hw_handle, p);
+                    }
                 }));
             }
 

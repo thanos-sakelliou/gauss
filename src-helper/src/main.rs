@@ -640,7 +640,9 @@ fn main() {
     {
         let st_hw = Arc::clone(&state);
         state.hid.set_on_hardware_profile(Arc::new(move |p| {
-            st_hw.on_hardware_profile_switched(p);
+            if !st_hw.hid.wake_receiver_watcher() {
+                st_hw.on_hardware_profile_switched(p);
+            }
         }));
     }
     {

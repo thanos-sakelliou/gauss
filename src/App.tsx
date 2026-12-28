@@ -504,6 +504,7 @@ export default function App() {
 function GaussApp() {
   const zoom = useDesktopZoom();
   const transportRef = useRef<KeyboardTransport | null>(null);
+  const receiverNoticeRef = useRef<((profile: number) => void) | null>(null);
   const adcTimerRef = useRef<number | null>(null);
   const workspaceScrollRef = useRef<HTMLDivElement | null>(null);
 
@@ -1288,6 +1289,13 @@ function GaussApp() {
         setLogs((prev) => [entry, ...prev].slice(0, 600));
       });
       transport.onHardwareEvent((ev) => {
+        if (ev.kind === 'profile' && snapshotRef.current?.info.deviceId === 4212 &&
+            snapshotRef.current.info.connectionType === '24g') {
+          // A receiver notification wakes the normal readback. Never select a
+          // profile or write lighting based on an unconfirmed event.
+          if (transportRef.current === transport) receiverNoticeRef.current?.(ev.profile);
+          return;
+        }
         if (ev.kind === 'fnLayer') {
           setSnapshot((prev) =>
             prev
@@ -3304,12 +3312,16 @@ function GaussApp() {
   useEffect(() => {
     if (!snapshot || transportRef.current?.isSimulator) return;
     let inFlight = false;
+    let notice: number | null = null;
+    let settleTimer: number | undefined;
     const connection = snapshot.info.connectionType ?? 'usb';
     const period = profileLighting && transportRef.current?.pollProfileSilent
       ? connection === 'usb' ? 100 : connection === '24g' ? 250 : 1000
       : 1000;
     let deferredSlot: number | null = null;
     let retryAfter = 0;
+    let verifiedUntil = 0;
+    let lastCheck = 0;
     const pollOnce = async (slotOnly = false) => {
       const tr = transportRef.current;
       const cur = snapshotRef.current;
@@ -3324,19 +3336,26 @@ function GaussApp() {
       ) {
         return;
       }
-      const background = slotOnly || document.hidden || !document.hasFocus();
-      if (background && (!lightingRef.current.enabled || !tr.pollProfileSilent)) return;
+      const expected = notice;
+      const background = expected !== null || slotOnly || document.hidden || !document.hasFocus();
+      if (background && ((!lightingRef.current.enabled && expected === null) || !tr.pollProfileSilent)) return;
+      const now = Date.now();
+      if (expected === null && background &&
+          (now < retryAfter || (now < verifiedUntil && now - lastCheck < 1000))) return;
+      notice = null;
+      lastCheck = now;
       inFlight = true;
       let showingProfile = false;
       try {
-        if (background && Date.now() < retryAfter) return;
         const delta = background ? null : await tr.pollHardwareStateSilent();
-        const profile = background ? await tr.pollProfileSilent?.() : delta?.profile;
+        const profile = background ? await tr.pollProfileSilent?.(expected !== null) : delta?.profile;
         if (profile == null) {
-          if (background && connection === '24g') retryAfter = Date.now() + 1000;
+          if (background && connection === '24g') retryAfter = Date.now() + (expected === null ? 1000 : 150);
           return;
         }
         retryAfter = 0;
+        // Only slow the fallback after a real notification agrees with readback.
+        if (expected !== null) verifiedUntil = expected === profile ? Date.now() + 30_000 : 0;
         if (tr !== transportRef.current || !snapshotRef.current || busyRef.current) return;
         const prev = snapshotRef.current;
         if (document.hidden && connection === '24g' && lightingRef.current.enabled) {
@@ -3459,11 +3478,21 @@ function GaussApp() {
       tick = (tick + 1) % (1000 / period);
       void pollOnce(tick !== 0);
     }, period);
+    receiverNoticeRef.current = (slot) => {
+      // Collapse bursts and let the onboard profile switch settle.
+      notice = slot;
+      window.clearTimeout(settleTimer);
+      settleTimer = window.setTimeout(() => {
+        if (notice !== null) void pollOnce();
+      }, 85);
+    };
     const onFocus = () => {
       void pollOnce();
     };
     window.addEventListener('focus', onFocus);
     return () => {
+      receiverNoticeRef.current = null;
+      window.clearTimeout(settleTimer);
       window.clearInterval(id);
       window.removeEventListener('focus', onFocus);
     };
