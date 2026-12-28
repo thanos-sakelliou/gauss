@@ -18,6 +18,10 @@ pub const CONFIG_USAGE_PAGE: u16 = 0xffff;
 pub const CONFIG_USAGE: u16 = 0x02;
 pub const TELEMETRY_USAGE: u16 = 0x01;
 pub const TELEMETRY_REPORT_ID: u8 = 5;
+
+#[path = "../../src-tauri/src/receiver_profiles.rs"]
+mod receiver_profiles;
+
 pub const BLE_USAGE_PAGE_1: u16 = 0xff55;
 pub const BLE_USAGE_PAGE_2: u16 = 0xff66;
 pub const BLE_USAGE: u16 = 0x0202;
@@ -1035,6 +1039,9 @@ impl HidManager {
             );
         }
 
+        let receivers = candidates.iter()
+            .filter(|c| receiver_profiles::is_receiver(c.vid, c.pid))
+            .count();
         candidates.sort_by_key(|c| connection_sort_key(&c.connection_type, c.interface_number));
 
         if let Some(ref target) = target_path {
@@ -1100,6 +1107,7 @@ impl HidManager {
         let connected_path_c = cand.path.clone();
         let connected_path_str = cand.path.to_string_lossy().into_owned();
         let connected_iface = cand.interface_number;
+        let profiles_only = connection_type == "24g" && receiver_profiles::is_receiver(vid, pid);
         let telemetry_path = if connection_type == "usb" {
             telemetry_entries
                 .iter()
@@ -1114,6 +1122,11 @@ impl HidManager {
                 })
                 .or_else(|| telemetry_entries.iter().find(|t| t.vid == vid && t.pid == pid))
                 .map(|t| t.path.clone())
+        } else if profiles_only {
+            let inputs = telemetry_entries.iter()
+                .filter(|t| t.vid == vid && t.pid == pid)
+                .map(|t| t.path.clone());
+            receiver_profiles::profile_input(dev_id, is_legacy_fb, receivers, inputs)
         } else {
             None
         };
@@ -1145,7 +1158,7 @@ impl HidManager {
         let mut has_telemetry = false;
         if let Some(tel_path) = telemetry_path {
             if let Ok(tel_dev) = api.open_path(&tel_path) {
-                has_telemetry = true;
+                has_telemetry = !profiles_only;
                 let stop_flag = Arc::new(AtomicBool::new(false));
                 let stop_clone = Arc::clone(&stop_flag);
                 let hw_cb = hw_profile_cb.clone();
@@ -1159,6 +1172,15 @@ impl HidManager {
                     while !stop_clone.load(Ordering::Relaxed) {
                         match tel_dev.read_timeout(&mut buf, 250) {
                             Ok(n) if n >= 2 => {
+                                // The receiver carries profile changes even without a travel stream.
+                                let n = if profiles_only {
+                                    if !receiver_profiles::is_profile_notice(&buf[..n]) {
+                                        continue;
+                                    }
+                                    3
+                                } else {
+                                    n
+                                };
                                 let report_id = buf[0];
                                 if report_id == TELEMETRY_REPORT_ID {
                                     let is_1byte = travel_1byte_flag.load(Ordering::Relaxed);

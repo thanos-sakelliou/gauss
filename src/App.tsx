@@ -487,6 +487,7 @@ export default function App() {
 
 function GaussApp() {
   const transportRef = useRef<KeyboardTransport | null>(null);
+  const receiverNoticeRef = useRef<((profile: number) => void) | null>(null);
   const adcTimerRef = useRef<number | null>(null);
   const workspaceScrollRef = useRef<HTMLDivElement | null>(null);
 
@@ -1122,6 +1123,13 @@ function GaussApp() {
         setLogs((prev) => [entry, ...prev].slice(0, 600));
       });
       transport.onHardwareEvent((ev) => {
+        if (ev.kind === 'profile' && snapshotRef.current?.info.deviceId === 4212 &&
+            snapshotRef.current.info.connectionType === '24g') {
+          // A receiver notification wakes the normal readback. Never select a
+          // profile or write lighting based on an unconfirmed event.
+          if (transportRef.current === transport) receiverNoticeRef.current?.(ev.profile);
+          return;
+        }
         if (ev.kind === 'fnLayer') {
           setSnapshot((prev) =>
             prev
@@ -3083,6 +3091,8 @@ function GaussApp() {
   useEffect(() => {
     if (!snapshot || transportRef.current?.isSimulator) return;
     let inFlight = false;
+    let notice: number | null = null;
+    let settleTimer: number | undefined;
     const pollOnce = async () => {
       const tr = transportRef.current;
       const cur = snapshotRef.current;
@@ -3094,19 +3104,20 @@ function GaussApp() {
         busyRef.current ||
         adcPollingRef.current ||
         calibratingRef.current ||
-        document.hidden ||
-        !document.hasFocus()
+        (notice === null && (document.hidden || !document.hasFocus()))
       ) {
         return;
       }
+      notice = null;
       inFlight = true;
       try {
         const delta = await tr.pollHardwareStateSilent();
-        if (!delta || !snapshotRef.current || busyRef.current) return;
+        if (!delta || tr !== transportRef.current || !snapshotRef.current || busyRef.current) return;
         const prev = snapshotRef.current;
 
         if (delta.profile !== prev.settings.profile) {
           const refreshed = await tr.readFullSnapshot();
+          if (tr !== transportRef.current || !tr.isConnected || busyRef.current) return;
           hydratedDksKeysRef.current.clear();
           for (const cfg of Object.values(refreshed.keys)) {
             if (cfg.mode === 2) {
@@ -3186,6 +3197,9 @@ function GaussApp() {
             flashStatus(`Keyboard switched to ${delta.osMode.toUpperCase()} mode`);
           }
         }
+      } catch (error) {
+        if (cur.info.connectionType !== '24g') throw error;
+        // A sleeping receiver can miss a read. Retry on the next foreground check.
       } finally {
         inFlight = false;
       }
@@ -3193,11 +3207,21 @@ function GaussApp() {
     const id = window.setInterval(() => {
       void pollOnce();
     }, 1000);
+    receiverNoticeRef.current = (slot) => {
+      // Collapse bursts and let the onboard profile switch settle.
+      notice = slot;
+      window.clearTimeout(settleTimer);
+      settleTimer = window.setTimeout(() => {
+        if (notice !== null) void pollOnce();
+      }, 85);
+    };
     const onFocus = () => {
       void pollOnce();
     };
     window.addEventListener('focus', onFocus);
     return () => {
+      receiverNoticeRef.current = null;
+      window.clearTimeout(settleTimer);
       window.clearInterval(id);
       window.removeEventListener('focus', onFocus);
     };

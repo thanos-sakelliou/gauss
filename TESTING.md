@@ -32,6 +32,7 @@ Thank you for helping test **Gauss** on your keyboard! Currently only the **Akko
 
 ### Phase 2 — Safe, Reversible Writes
 - [ ] **Profile Switching:** Switch between onboard profiles (`P1` ↔ `P2`…`P4`) and verify the keyboard switches and reads back correctly.
+- [ ] **M1 V5 TMR receiver notifications (4212, 3151:5038)** — Use the onboard shortcut with the editor unfocused and again with Desktop or Helper in the tray. Check the active slot after rapid switches. Verify USB travel and gamepad controls remain unavailable over the receiver. With the optional notification collection unavailable, check that normal profile readback still works.
 - [ ] **Main RGB:** Change effect, brightness, speed, and color — verify speed and brightness aren't swapped and white/colors look right.
 - [ ] **Per-Key RGB:** Paint a few keys (left-click paint, right-click erase) and confirm the exact physical keys light up.
 - [ ] **Side LED Strip *(if equipped)*:** Change mode, brightness, and color and confirm the side lightbars update.

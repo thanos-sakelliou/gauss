@@ -48,6 +48,8 @@ Use Gauss 100% locally in your browser over WebHID with zero installation, pair 
 - **Isolated Demo Sandbox & Visual Board Picker**: Explore 72 keyboard models (covering all 127 hardware revisions) in a self-contained in-memory sandbox without touching your real profiles or settings, with opt-in interactive keyboard input and one-click Reset Demo.
 - **In-App Report Issue Button**: Opens GitHub's structured Board Test Report with your connected board's model, `dev_id`, firmware version, `VID:PID`, connection mode, and runtime mode pre-filled.
 
+The M1 V5 TMR (device 4212, receiver 3151:5038) can report onboard profile changes over 2.4 GHz. Desktop and Helper listen for profile notifications when a single matching receiver is present. WebHID uses the additional collection only when already permitted. Analog travel and gamepad mode still require USB.
+
 ### Windows Native Background Features *(Gauss Helper or Desktop App)*
 - **Auto-Profile Switching**: Automatically switches onboard keyboard profiles when alt-tabbing into games or applications, with anti-cheat process resolution (`BattlEye` / `EasyAntiCheat` / `Vanguard`), folder-based rules, and native Browse Folder / `.exe` pickers.
 - **Analog Gamepad Mode (Virtual Xbox 360)**: Pure-software Hall-effect analog sticks, triggers, and buttons over Microsoft WHQL-signed **ViGEmBus v1.22.0** (with 1-click SHA-256-verified in-app install & uninstall in Settings) — never modifies your onboard keyboard profiles.
