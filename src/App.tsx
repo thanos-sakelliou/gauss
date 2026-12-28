@@ -36,6 +36,7 @@ import {
   type AdvSubTab,
 } from './components/AdvancedKeysPanel';
 import { AppSettingsPanel } from './components/AppSettingsPanel';
+import { useDesktopZoom } from './hooks/useDesktopZoom';
 import { DesktopTitlebar } from './components/DesktopTitlebar';
 import { InstanceConflictOverlay } from './components/InstanceConflictOverlay';
 import { DiagnosticsPanel } from './components/DiagnosticsPanel';
@@ -486,6 +487,7 @@ export default function App() {
 }
 
 function GaussApp() {
+  const zoom = useDesktopZoom();
   const transportRef = useRef<KeyboardTransport | null>(null);
   const adcTimerRef = useRef<number | null>(null);
   const workspaceScrollRef = useRef<HTMLDivElement | null>(null);
@@ -3227,6 +3229,16 @@ function GaussApp() {
         return;
       }
       const k = e.key.toLowerCase();
+      if (e.ctrlKey && isTauriDesktop() && !zoom.failed && !e.defaultPrevented) {
+        const step = k === '+' || k === '=' || e.code === 'NumpadAdd' ? 1
+          : k === '-' || k === '_' || e.code === 'NumpadSubtract' ? -1
+          : k === '0' || e.code === 'Numpad0' ? 0 : null;
+        if (step !== null) {
+          e.preventDefault();
+          zoom.adjust(step);
+          return;
+        }
+      }
       const isUndo = k === 'z' && !e.shiftKey;
       const isRedo = k === 'y' || (k === 'z' && e.shiftKey);
       if (!isUndo && !isRedo) return;
@@ -3255,7 +3267,7 @@ function GaussApp() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeTab, pendingRemapConfirm, history.canUndo, history.canRedo, handleUndo, handleRedo]);
+  }, [activeTab, pendingRemapConfirm, history.canUndo, history.canRedo, handleUndo, handleRedo, zoom.adjust, zoom.failed]);
 
   const executeRemapKey = async (keyIdx: number, code: number, layer: KeymapLayerId) => {
     const snap = snapshotRef.current;
@@ -6135,7 +6147,7 @@ function GaussApp() {
   if (!snapshot) {
     return (
       <div className="flex h-screen flex-col overflow-hidden">
-        <DesktopTitlebar />
+        <DesktopTitlebar zoom={zoom} />
         <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
           {demoPickerOpen ? (
             <BoardPickerPage
@@ -6866,6 +6878,7 @@ function GaussApp() {
   return (
     <div className="flex h-screen flex-col overflow-hidden">
       <DesktopTitlebar
+        zoom={zoom}
         connected
         isSimulator={transportRef.current?.isSimulator ?? false}
         subtitle={
@@ -6881,12 +6894,12 @@ function GaussApp() {
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
         <div
           inert={instanceConflict || undefined}
-          className={`flex min-h-0 flex-1 flex-col overflow-hidden transition lg:flex-row ${
+          className={`flex min-h-0 flex-1 flex-col overflow-hidden transition md:flex-row ${
             instanceConflict ? 'pointer-events-none select-none opacity-35 grayscale' : ''
           }`}
         >
         {/* Flagship Left Navigation Rail */}
-        <aside className="flex w-full shrink-0 flex-col justify-between overflow-y-auto border-b border-zinc-800/80 bg-[#0a0d13]/95 p-4 lg:w-60 lg:border-b-0 lg:border-r">
+        <aside className="flex w-full shrink-0 flex-col justify-between overflow-y-auto border-b border-zinc-800/80 bg-[#0a0d13]/95 p-4 max-md:max-h-[32vh] md:w-56 md:border-b-0 md:border-r lg:w-60">
           <div>
             {/* Brand */}
             <div className="mb-5 flex items-start gap-2.5">
@@ -7033,7 +7046,7 @@ function GaussApp() {
             {/* Nav Links */}
             <nav
               ref={navPill.containerRef}
-              className="relative grid grid-cols-2 gap-1 sm:grid-cols-3 lg:grid-cols-1"
+              className="relative grid grid-cols-2 gap-1 sm:grid-cols-3 md:grid-cols-1"
             >
               <SlidingPill
                 rect={navPill.rect}
@@ -7189,7 +7202,7 @@ function GaussApp() {
         </aside>
 
         {/* Main Studio Workspace */}
-        <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden pt-3">
+        <main className="editor-workspace flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden pt-3">
           {/* Pinned Status Bar + Keyboard Visual */}
           <div className="mx-auto w-full max-w-[1292px] shrink-0 space-y-3 px-4 lg:max-w-[1308px] lg:px-6">
             {/* Quick Hardware Status Bar */}
@@ -7592,7 +7605,7 @@ function GaussApp() {
           {/* Scrollable Options Workspace */}
           <div
             ref={workspaceScrollRef}
-            className="mt-3 min-h-0 w-full flex-1 overflow-y-auto overflow-x-hidden pb-3"
+            className="editor-options mt-3 min-h-0 w-full flex-1 overflow-y-auto overflow-x-hidden pb-3"
           >
             {/* Active Workspace View (smooth panel transition per tab) */}
             <div
