@@ -649,6 +649,21 @@ fn main() {
             st_ap.handle_auto_profile_switch(ev);
         });
     }
+    {
+        let st = Arc::clone(&state);
+        hid::profile_lighting::watch_background(move |id, period| {
+            if st.events.has_clients() {
+                return;
+            }
+            let current = || st.config.lock().ok().map(|cfg| cfg.profile);
+            let Some(previous) = current() else { return };
+            if let Some(slot) = st.hid.background_profile_change(id, previous, period) {
+                if !st.events.has_clients() && current() == Some(previous) {
+                    st.on_hardware_profile_switched(slot);
+                }
+            }
+        });
+    }
     start_http_server(Arc::clone(&state));
 
     // Quietly check for Helper updates 5s after launch and every 6 hours (zero idle CPU while sleeping)

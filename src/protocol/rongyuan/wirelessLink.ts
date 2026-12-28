@@ -309,6 +309,15 @@ export class DongleHidLink implements HidLink, WirelessBatterySource {
     }
   }
 
+  // Only query the receiver until its keyboard is awake and ready.
+  async canPollProfile(): Promise<boolean> {
+    if (this.legacyFbMode || !this.inner.isOpen || this.inFlightOps) return false;
+    return this.enqueue(async () => {
+      const status = parseDongleF7Response(await this.rawCommonFeature(PKT_F7_STATUS));
+      return !!status && status.keyboardOnline && status.isCanSend && !status.isRfBoot;
+    });
+  }
+
   private async waitCanSend(): Promise<boolean> {
     for (let i = 0; i < 6; i++) {
       const st = await this.queryStatusRaw();

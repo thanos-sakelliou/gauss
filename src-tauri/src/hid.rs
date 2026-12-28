@@ -262,6 +262,19 @@ struct HidInputReportPayload {
     data: Vec<u8>,
 }
 
+type LightingHid = HidState;
+use crate::desktop_config::ProfileIndicatorSync as LightingIndicator;
+
+#[path = "profile_lighting.rs"]
+pub mod profile_lighting;
+
+impl HidState {
+    fn lighting_device(&self) -> (u32, bool) {
+        let id = self.connected_dev_id.load(Ordering::SeqCst);
+        (id, is_yc3121_yc500_dev_id(id) || self.travel_1byte.load(Ordering::Relaxed))
+    }
+}
+
 fn build_akko_packet(cmd: u8, args: &[u8]) -> [u8; 64] {
     let mut buf = [0u8; 64];
     buf[0] = cmd;
@@ -1271,8 +1284,7 @@ impl HidState {
     }
 
     pub fn set_profile(&self, profile: u8) -> Result<(), String> {
-        let dev_id = self.connected_dev_id.load(Ordering::SeqCst);
-        let is_yc500 = is_yc3121_yc500_dev_id(dev_id) || self.travel_1byte.load(Ordering::Relaxed);
+        let (_, is_yc500) = self.lighting_device();
         let pkt = if is_yc500 {
             build_akko_packet(0x05, &[(profile & 3) * 4])
         } else {
@@ -1366,6 +1378,18 @@ pub fn hid_list_devices(
     filters: Option<Vec<HidDeviceFilter>>,
 ) -> Result<Vec<HidDiscoveredDevice>, String> {
     state.list_devices_internal(filters)
+}
+
+// A Low Memory reopen replaces the webview but the tray still owns the
+// physical handle. Wait for any in-progress preset transfer before handing it back.
+#[tauri::command]
+pub async fn hid_active_device(state: State<'_, HidState>) -> Result<Option<HidDiscoveredDevice>, String> {
+    let _guard = profile_lighting::RESTORE.lock().map_err(|e| e.to_string())?;
+    if !state.is_open() {
+        return Ok(None);
+    }
+    let info = state.connected_device_info.lock().map_err(|e| e.to_string())?;
+    Ok(info.clone())
 }
 
 #[tauri::command]

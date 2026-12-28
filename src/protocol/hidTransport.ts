@@ -13,6 +13,7 @@ import {
   listNativeHidDevices,
   probeHelper,
   type HidConnectOptions,
+  type NativeHidDiscoveredDevice,
   type HidLink,
 } from './desktopHid';
 import { buildRongyuanPacket, parseUsbVersionResponse } from './rongyuan/packets';
@@ -320,8 +321,8 @@ export function createConfigurableWebHidLink(
 }
 
 /** Probe GET_USB_VERSION (0x8F) over an open HidLink to read firmware dev_id (uint32 LE) */
-async function probeDeviceId(link: HidLink): Promise<number> {
-  if (typeof link.devId === 'number' && link.devId > 0) {
+async function probeDeviceId(link: HidLink, verify = false): Promise<number> {
+  if (!verify && typeof link.devId === 'number' && link.devId > 0) {
     return link.devId;
   }
   const pkt = buildRongyuanPacket(0x8f, []);
@@ -592,6 +593,7 @@ export async function listRecognizedDevices(
 }
 
 export interface AutoConnectOptions {
+  resumeDevice?: NativeHidDiscoveredDevice;
   includeExperimental?: boolean;
   targetPath?: string;
   webHidDevice?: HIDDevice;
@@ -619,7 +621,10 @@ export async function connectKeyboardAuto(
 
   let link: HidLink;
   if (isTauriDesktop()) {
-    link = createTauriHidLink(TELEMETRY_REPORT_ID, openOpts);
+    const active = opts?.resumeDevice;
+    const resume = active && active.path === opts?.targetPath && allowedDevIds.includes(active.devId) &&
+      filters.some(f => f.vid === active.vid && f.pid === active.pid) ? active : undefined;
+    link = createTauriHidLink(TELEMETRY_REPORT_ID, openOpts, resume);
   } else {
     const useHelper = isHelperConnected() || (await probeHelper(250));
     link = useHelper
@@ -680,7 +685,10 @@ export async function connectKeyboardAuto(
 
   let devId: number;
   try {
-    devId = await probeDeviceId(link);
+    devId = await probeDeviceId(link, !!opts?.resumeDevice);
+    if (opts?.resumeDevice && devId !== opts.resumeDevice.devId) {
+      throw new Error('The receiver is now connected to a different keyboard.');
+    }
   } catch (err) {
     await link.close().catch(() => {});
     throw err;
