@@ -94,11 +94,13 @@ import { useOsKeyboardLayout } from './hooks/useOsKeyboardLayout';
 import {
   connectKeyboardAuto,
   listRecognizedDevices,
+  type AutoConnectOptions,
   type RecognizedDevice,
 } from './protocol/hidTransport';
 import { createMockRongyuanTransport } from './protocol/rongyuan/mockHidLink';
 import {
   getActiveHidFilters,
+  getAllowedDevIds,
   getExperimentalBoardCount,
   getExperimentalRongyuanEnabled,
   resolveRongyuanProfileByDevId,
@@ -156,6 +158,17 @@ import {
   type SettingsApplyScope,
 } from './protocol/profileLibrary';
 import {
+  captureLighting,
+  colorsDiffer,
+  indicatorForLighting,
+  loadLighting,
+  restoreProfileLighting,
+  rgbSettingsDiffer,
+  saveLighting,
+  toggleLighting,
+  type ProfileLighting,
+} from './protocol/profileLighting';
+import {
   GAUSS_INSTALLER_URL,
   GAUSS_RELEASES_URL,
   LEGACY_KNOB_PROXY_CCW,
@@ -186,6 +199,7 @@ import {
   listenTrayKnobFilterToggle,
   listenTrayProfileSwitch,
   listenWebAppPresenceChanged,
+  getActiveDesktopDevice,
   probeDesktopKeyboard,
   probeHelper,
   quitDesktopApp,
@@ -231,6 +245,7 @@ declare const __APP_VERSION__: string;
 declare const __BUILD_ID__: string;
 import type {
   DeviceSettings,
+  HardwareStateDelta,
   KeyHallConfig,
   KeymapLayerId,
   KeyboardSnapshot,
@@ -722,7 +737,9 @@ function GaussApp() {
   const streamEnabledRef = useRef(streamEnabled);
   streamEnabledRef.current = streamEnabled;
   const [adcPolling, setAdcPolling] = useState(false);
-  const [busyTask, setBusyTask] = useState<string | null>(null);
+  const [operation, setBusyTask] = useState<string | null>(null);
+  const [confirmedProfile, setConfirmedProfile] = useState<number | null>(null);
+  const busyTask = confirmedProfile === null ? operation : `Loading P${confirmedProfile + 1} settings…`;
   const [keyWriteToast, setKeyWriteToast] = useState<string | null>(null);
   const busy = busyTask !== null;
   const [error, setError] = useState<string | null>(null);
@@ -778,7 +795,10 @@ function GaussApp() {
   const lastRemapConfirmRef = useRef(pendingRemapConfirm);
   if (pendingRemapConfirm) lastRemapConfirmRef.current = pendingRemapConfirm;
   const remapConfirmPresence = useAnimatedPresence(Boolean(pendingRemapConfirm), 140);
-  const profilePill = useSlidingIndicator(snapshot?.settings.profile ?? null);
+  // Show the confirmed hardware slot immediately. Keep editing disabled
+  // until its settings arrive to prevent edits to the previous slot's bindings.
+  const displayedProfile = confirmedProfile ?? snapshot?.settings.profile ?? 0;
+  const profilePill = useSlidingIndicator(snapshot ? displayedProfile : null);
   const navPill = useSlidingIndicator(activeTab);
   const pollingPill = useSlidingIndicator(snapshot?.settings.pollingRateCode ?? null);
   const [minimizeToTray, setMinimizeToTrayState] = useState<boolean>(() => {
@@ -1111,6 +1131,150 @@ function GaussApp() {
     };
   }, []);
 
+  const lightingRef = useRef<ProfileLighting>({ enabled: false, slots: {} });
+  const [profileLighting, setProfileLighting] = useState(false);
+  // A second shortcut can return to the original slot while its replacement
+  // is still loading. Reconcile any early lighting write on the next poll.
+  const pendingLightingRef = useRef<number | null>(null);
+
+  const setLightingStore = (next: ProfileLighting) => {
+    lightingRef.current = next;
+    pendingLightingRef.current = null;
+    setProfileLighting(next.enabled);
+  };
+
+  const persistLighting = (next: ProfileLighting, snap: KeyboardSnapshot) => {
+    const tr = transportRef.current;
+    if (!tr || snapshotRef.current?.info.deviceId !== snap.info.deviceId) return;
+    setLightingStore(next);
+    void saveLighting(next, tr, snap, getBoardKeysForSnapshot(snap)).catch(() =>
+      setError('Could not save profile lighting. Check local storage and your Gauss Helper version.')
+    );
+  };
+
+  // Only successful edits update the slot. Reading shared LEDs during a switch must never save them.
+  const rememberLighting = (snap: KeyboardSnapshot) => {
+    const store = lightingRef.current;
+    if (!store.enabled || snap.rgb.mode === 21 || snap.rgb.mode === 22) return;
+    const slot = snap.settings.profile;
+    const lighting = captureLighting(snap, hasNativeBackend() ? profileIndicatorRef.current : undefined);
+    if (lighting.rgb.mode !== 13 && store.slots[slot]) {
+      lighting.perKeyRgb = store.slots[slot].perKeyRgb;
+    }
+    persistLighting({ ...store, slots: { ...store.slots, [slot]: lighting } }, snap);
+  };
+
+  const applySlotLighting = async (
+    tr: KeyboardTransport, current: KeyboardSnapshot, beforeCommit?: () => Promise<void>
+  ) => {
+    const slot = current.settings.profile;
+    const saved = lightingRef.current.slots[slot];
+    if (!lightingRef.current.enabled || !saved) return current;
+    const cfg = profileIndicatorRef.current;
+    try {
+      if (hasNativeBackend() && cfg.enabled && !tr.isSimulator) {
+        const off = saved.ledPowerOff || saved.rgb.mode === 0;
+        const next = indicatorForLighting(cfg, saved);
+        let target = saved;
+        if (off || saved.rgb.mode === 1 || saved.rgb.mode === 13) {
+          const keys = getBoardKeysForSnapshot(current);
+          const base = resolveBasePerKeyMap(next, saved.perKeyRgb, keys, current.info.capabilities?.rgbCommonColor);
+          const { colors } = composePerKeyWithIndicator(
+            base, next, slot, current.keymaps, profileLibraryRef.current, keys, current.info.deviceId
+          );
+          target = {
+            ...saved, ledPowerOff: false, perKeyRgb: colors,
+            rgb: saved.rgb.mode === 13 ? saved.rgb : {
+              ...saved.rgb, mode: 13, direction: 0, brightness: saved.rgb.brightness || 3,
+            },
+          };
+        }
+        // An animation pauses the indicator. Keep this slot's paint for a switch back to Custom.
+        const restored = await restoreProfileLighting(tr, current, target, beforeCommit);
+        if (!beforeCommit) commitProfileIndicator(() => next);
+        return restored;
+      }
+      return await restoreProfileLighting(tr, current, saved, beforeCommit);
+    } catch (err) {
+      if (beforeCommit) throw err;
+      setError(`Could not restore P${slot + 1} lighting: ${err instanceof Error ? err.message : err}`);
+      return tr.readFullSnapshot().catch(() => current);
+    }
+  };
+
+  const handleToggleProfileLighting = async () => {
+    const snap = snapshotRef.current;
+    const tr = transportRef.current;
+    if (!tr?.isConnected || !snap || busyRef.current) return;
+    const store = lightingRef.current;
+    const base = captureLighting(snap, hasNativeBackend() ? profileIndicatorRef.current : undefined);
+    const next = toggleLighting(store, snap, base);
+    persistLighting(next, snap);
+    if (next.enabled && store.slots[snap.settings.profile]) {
+      setBusyTask('Restoring lighting…');
+      try {
+        const restored = await applySlotLighting(tr, snap);
+        snapshotRef.current = restored;
+        setSnapshot(restored);
+      } finally {
+        setBusyTask(null);
+      }
+    }
+  };
+
+  // The keymap and Hall tables can take several seconds over a receiver.
+  // Restore lighting first, using the last known shortcut locations just like
+  // the tray. Reconcile with the new profile's actual keymap after the refresh.
+  const restoreSwitchLighting = async (
+    tr: KeyboardTransport, slot: number, delta?: HardwareStateDelta | null, manual = false
+  ) => {
+    const prev = snapshotRef.current;
+    const store = lightingRef.current;
+    if (!prev || !tr.pollProfileSilent || tr.isSimulator || prev.info.connectionType === 'bt' ||
+        !store.enabled || !store.slots[slot]) return false;
+    if (delta && delta.profile !== slot) return false;
+    const state = delta ?? await tr.readSwitchLighting?.();
+    if (!state) return false;
+    const confirmSlot = async () => {
+      if (await tr.pollProfileSilent?.(true) !== slot || tr !== transportRef.current ||
+          !tr.isConnected || lightingRef.current !== store || (!manual && busyRef.current)) {
+        throw new Error('Profile changed during lighting restore. Gauss will check again.');
+      }
+    };
+    const { rgb, ...settings } = state;
+    await applySlotLighting(tr, {
+      ...prev, rgb, sideRgb: undefined, settings: { ...prev.settings, ...settings, profile: slot },
+    }, confirmSlot);
+    pendingLightingRef.current = slot;
+    return true;
+  };
+
+  const readSwitchedProfile = async (
+    transport: KeyboardTransport, requestedSlot?: number, observedSlot?: number,
+    delta?: HardwareStateDelta | null
+  ) => {
+    const previous = snapshotRef.current;
+    const wireless = previous?.info.connectionType === '24g' && !transport.isSimulator;
+    if (wireless && requestedSlot !== undefined && transport.pollProfileSilent) {
+      const confirmed = await transport.pollProfileSilent(true);
+      if (confirmed === requestedSlot) setConfirmedProfile(confirmed);
+    }
+    const target = requestedSlot ?? observedSlot;
+    const early = target !== undefined && (observedSlot !== undefined || target !== previous?.settings.profile) &&
+      await restoreSwitchLighting(transport, target, delta, requestedSlot !== undefined);
+    const current = await transport.readFullSnapshot({ switching: true });
+    const slot = current.settings.profile;
+    if (transport === transportRef.current && pendingLightingRef.current === slot) pendingLightingRef.current = null;
+    if (
+      transport !== transportRef.current || !transport.isConnected ||
+      previous?.info.deviceId !== current.info.deviceId || (!early && previous.settings.profile === slot) ||
+      (requestedSlot === undefined ? busyRef.current : requestedSlot !== slot)
+    ) return current;
+    const synced = await applySlotLighting(transport, current);
+    pendingLightingRef.current = null;
+    return synced;
+  };
+
   const connectWith = async (transport: KeyboardTransport) => {
     setError(null);
     setBusyTask('Connecting…');
@@ -1192,7 +1356,7 @@ function GaussApp() {
                 if (!transportRef.current?.isConnected) return;
               }
               const prevProfile = snapshotRef.current?.settings.profile;
-              const refreshed = await transportRef.current.readFullSnapshot();
+              const refreshed = await readSwitchedProfile(transport);
               hydratedDksKeysRef.current.clear();
               for (const cfg of Object.values(refreshed.keys)) {
                 if (cfg.mode === 2) {
@@ -1223,10 +1387,28 @@ function GaussApp() {
           })();
         }
       });
-      await transport.connect();
+      const device = await transport.connect();
       transportRef.current = transport;
-      setBusyTask('Reading keyboard…');
-      const snap = await transport.readFullSnapshot();
+      setBusyTask(`Connected to ${device.productName} · Reading settings…`);
+      let snap = await transport.readFullSnapshot();
+      try {
+        const saved = await loadLighting(snap.info.deviceId, transport.isSimulator);
+        setLightingStore(saved);
+        if (saved.enabled && hasNativeBackend() && !transport.isSimulator) {
+          await saveLighting(saved, transport, snap, getBoardKeysForSnapshot(snap));
+        }
+      } catch {
+        setLightingStore({ enabled: false, slots: {} });
+        setError('Could not load profile lighting. Check your Gauss version or local storage.');
+      }
+      // A low-memory tray reopen creates a new editor. Recover even if the
+      // shortcut was pressed just before the background check could run.
+      const prefs = lightingRef.current;
+      const restoreOnConnect = hasNativeBackend() && !transport.isSimulator &&
+        prefs.enabled && !!prefs.slots[snap.settings.profile] &&
+        ((snap.info.connectionType ?? 'usb') === 'usb' ||
+          (snap.info.connectionType === '24g' && await transport.pollProfileSilent?.() === snap.settings.profile));
+      if (restoreOnConnect) snap = await applySlotLighting(transport, snap);
       if (transport.isSimulator) {
         const demoLayout =
           snap.info.layoutMode === 'matrix-fallback'
@@ -1284,7 +1466,13 @@ function GaussApp() {
       }
 
       if (!transport.isSimulator && hasNativeBackend() && profileIndicatorRef.current.enabled) {
-        void applyProfileIndicatorRef.current(profileIndicatorRef.current, snap, { quiet: true });
+        const saved = lightingRef.current.slots[snap.settings.profile];
+        if (lightingRef.current.enabled && saved) {
+          // A background switch may already have painted this slot while the UI was closed.
+          commitProfileIndicator((cfg) => indicatorForLighting(cfg, saved));
+        } else {
+          void applyProfileIndicatorRef.current(profileIndicatorRef.current, snap, { quiet: true });
+        }
       }
       setActiveLayer('base');
       history.clearHardware();
@@ -1317,26 +1505,32 @@ function GaussApp() {
         reason: 'connect',
         isSimulator: transport.isSimulator,
       });
+      return true;
     } catch (err) {
+      // A partial snapshot must not leave a stale transport that closes the
+      // next attempt's newly opened handle.
+      if (transportRef.current === transport) transportRef.current = null;
+      if (transport.isConnected) await transport.disconnect().catch(() => {});
       setError(err instanceof Error ? err.message : String(err));
+      return false;
     } finally {
       setBusyTask(null);
     }
   };
 
-  const connectAuto = async (target?: { targetPath?: string; webHidDevice?: HIDDevice }) => {
+  const connectAuto = async (target?: AutoConnectOptions) => {
     setError(null);
     setBusyTask('Connecting…');
     try {
       const transport = await connectKeyboardAuto({
+        ...target,
         includeExperimental: experimentalBoards,
-        targetPath: target?.targetPath,
-        webHidDevice: target?.webHidDevice,
       });
-      await connectWith(transport);
+      return await connectWith(transport);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       setBusyTask(null);
+      return false;
     }
   };
 
@@ -1423,6 +1617,7 @@ function GaussApp() {
       setDemoSandbox(sb);
       setDemoInteractiveInput(false);
       tr.setDemoInteractiveMode?.(false);
+      setLightingStore({ enabled: false, slots: {} });
       setSnapshot(freshSnap);
       setActiveLayer('base');
       history.clearAll();
@@ -1476,7 +1671,10 @@ function GaussApp() {
     setError(null);
     try {
       await flushPendingKeyWrites();
-      const snap = await transportRef.current.readFullSnapshot();
+      const current = await transportRef.current.readFullSnapshot();
+      const snap = current.settings.profile !== snapshotRef.current?.settings.profile
+        ? await applySlotLighting(transportRef.current, current)
+        : current;
       setSnapshot(snap);
       setActiveLayer('base');
       history.clearHardware();
@@ -1809,6 +2007,7 @@ function GaussApp() {
       };
       snapshotRef.current = updated;
       setSnapshot(updated);
+      if (ledPowerOff !== prevLedOff) rememberLighting(updated);
       const label =
         winLock !== prevWinLock
           ? `${winLock ? 'Enable' : 'Disable'} Win Lock`
@@ -1918,6 +2117,7 @@ function GaussApp() {
       const updated = { ...snap, perKeyRgb: restoredPerKey, settings: nextSettings };
       snapshotRef.current = updated;
       setSnapshot(updated);
+      rememberLighting(updated);
       history.push({
         label: 'Apply Max Competitive preset',
         scope: 'hardware',
@@ -1946,6 +2146,7 @@ function GaussApp() {
               snapshotRef.current = s;
               setSnapshot(s);
             }
+            if (snapshotRef.current) rememberLighting(snapshotRef.current);
           } finally {
             setBusyTask(null);
           }
@@ -1981,7 +2182,7 @@ function GaussApp() {
     try {
       await flushPendingKeyWrites();
       await transportRef.current.setProfile(p);
-      const refreshed = await transportRef.current.readFullSnapshot();
+      const refreshed = await readSwitchedProfile(transportRef.current, p);
       snapshotRef.current = refreshed;
       setSnapshot(refreshed);
       setActiveLayer('base');
@@ -2008,6 +2209,7 @@ function GaussApp() {
       }
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      setConfirmedProfile(null);
       setBusyTask(null);
       busyRef.current =
         keyWriteInFlightRef.current > 0 || pendingKeyWritesRef.current.size > 0;
@@ -2054,6 +2256,7 @@ function GaussApp() {
     setError(null);
     try {
       await t.setSideRgb(nextSide);
+      rememberLighting({ ...snap, sideRgb: nextSide });
       setSnapshot((prev) => {
         if (!prev) return prev;
         const updated = { ...prev, sideRgb: nextSide };
@@ -2187,6 +2390,7 @@ function GaussApp() {
       };
       snapshotRef.current = updated;
       setSnapshot(updated);
+      rememberLighting(updated);
       if (helperConnected) {
         const boardKeys = getBoardKeysForSnapshot(updated);
         void syncHelperProfileIndicator(
@@ -2255,6 +2459,7 @@ function GaussApp() {
           backgroundOrigin: { kind: 'staticColor', rgb: nextOriginRgb },
         }));
         await applyProfileIndicatorToHardware(nextCfg, snap);
+        rememberLighting(snap);
         const afterSnap = snapshotRef.current;
         if (afterSnap) {
           const afterState = {
@@ -2308,6 +2513,7 @@ function GaussApp() {
             snapshotRef.current = updated;
             return updated;
           });
+          rememberLighting({ ...snap, rgb });
           const afterSnap = snapshotRef.current;
           if (afterSnap) {
             const afterState = {
@@ -2352,15 +2558,23 @@ function GaussApp() {
       if (wakeLedPower) {
         await transportRef.current.setPowerFlags(false, snap.settings.winLock);
       }
+      let perKeyRgb = restoredPerKey;
+      const saved = lightingRef.current.slots[snap.settings.profile];
+      if (lightingRef.current.enabled && saved && rgb.mode === 13 && snap.rgb.mode !== 13 &&
+          rgb.direction === 0 && colorsDiffer(restoredPerKey, saved.perKeyRgb)) {
+        perKeyRgb = saved.perKeyRgb;
+        await transportRef.current.writePerKeyRgb(perKeyRgb, 0);
+      }
       await transportRef.current.setRgb(rgb);
       const updated: KeyboardSnapshot = {
         ...snap,
         rgb,
-        perKeyRgb: restoredPerKey,
+        perKeyRgb,
         settings: wakeLedPower ? { ...snap.settings, ledPowerOff: false } : snap.settings,
       };
       snapshotRef.current = updated;
       setSnapshot(updated);
+      rememberLighting(updated);
       const afterState = {
         rgb: { ...updated.rgb },
         ledPowerOff: updated.settings.ledPowerOff,
@@ -2463,6 +2677,10 @@ function GaussApp() {
         };
         snapshotRef.current = updated;
         return updated;
+      });
+      rememberLighting({
+        ...snap, rgb: nextRgb, perKeyRgb: nextBaseColors,
+        settings: wakeLedPower ? { ...snap.settings, ledPowerOff: false } : snap.settings,
       });
       if (shouldRecord) {
         const afterSnap = snapshotRef.current;
@@ -2694,7 +2912,9 @@ function GaussApp() {
 
     if (!opts?.quiet) setBusyTask('Updating profile indicator LED…');
     try {
-      await transportRef.current.writePerKeyRgb(composed.colors, 0);
+      if (!opts?.quiet || colorsDiffer(snap.perKeyRgb, composed.colors)) {
+        await transportRef.current.writePerKeyRgb(composed.colors, 0);
+      }
       let nextRgb = snap.rgb;
       const wakeLedPower = snap.settings.ledPowerOff;
       if (wakeLedPower) {
@@ -2709,16 +2929,15 @@ function GaussApp() {
         };
         await transportRef.current.setRgb(nextRgb);
       }
-      setSnapshot((prev) =>
-        prev
-          ? {
-              ...prev,
-              rgb: nextRgb,
-              perKeyRgb: composed.colors,
-              settings: wakeLedPower ? { ...prev.settings, ledPowerOff: false } : prev.settings,
-            }
-          : prev
-      );
+      const updated = {
+        ...snap,
+        rgb: nextRgb,
+        perKeyRgb: composed.colors,
+        settings: wakeLedPower ? { ...snap.settings, ledPowerOff: false } : snap.settings,
+      };
+      snapshotRef.current = updated;
+      setSnapshot(updated);
+      if (opts?.forceSwitchToPerKey) rememberLighting(updated);
       if (helperConnected) {
         void syncHelperProfileIndicator(
           buildHelperIndicatorSyncPayload(
@@ -2757,7 +2976,7 @@ function GaussApp() {
     if (!enabled) {
       setPickingIndicatorKey(false);
       const prevCfg = profileIndicatorRef.current;
-      if (transportRef.current?.isConnected && snap) {
+      if (transportRef.current?.isConnected && snap && snap.rgb.mode === 13) {
         setBusyTask('Restoring lighting…');
         try {
           const hasSavedPerKey = Boolean(
@@ -3038,7 +3257,7 @@ function GaussApp() {
   };
 
   const busyRef = useRef(busy);
-  busyRef.current = busy || keyWriteInFlightRef.current > 0 || pendingKeyWritesRef.current.size > 0;
+  busyRef.current = operation !== null || keyWriteInFlightRef.current > 0 || pendingKeyWritesRef.current.size > 0;
   const snapshotRef = useRef(snapshot);
   snapshotRef.current = snapshot;
   const adcPollingRef = useRef(adcPolling);
@@ -3080,12 +3299,18 @@ function GaussApp() {
   // Lightweight background sync (~1s) over the main Config interface (0x84/0x85/0x89/0x87)
   // Detects onboard Fn+AltGr (Fn 1/2), Fn+F9..F12 (Profile), Fn+Win, Fn+O, Fn+W, and RGB hotkeys reliably
   // even when Chrome hasn't separately granted the secondary 0xFFFF:0x01 notification interface.
-  // Strictly paused while unfocused or hidden so 8000 Hz gaming on a primary monitor never sees
-  // background USB Feature Report polling (syncs immediately when Gauss regains focus).
+  // Background checks are limited to the active slot for opt-in per-profile lighting.
+  // Some boards switch profiles without sending the expected notification.
   useEffect(() => {
     if (!snapshot || transportRef.current?.isSimulator) return;
     let inFlight = false;
-    const pollOnce = async () => {
+    const connection = snapshot.info.connectionType ?? 'usb';
+    const period = profileLighting && transportRef.current?.pollProfileSilent
+      ? connection === 'usb' ? 100 : connection === '24g' ? 250 : 1000
+      : 1000;
+    let deferredSlot: number | null = null;
+    let retryAfter = 0;
+    const pollOnce = async (slotOnly = false) => {
       const tr = transportRef.current;
       const cur = snapshotRef.current;
       if (
@@ -3095,20 +3320,49 @@ function GaussApp() {
         !cur ||
         busyRef.current ||
         adcPollingRef.current ||
-        calibratingRef.current ||
-        document.hidden ||
-        !document.hasFocus()
+        calibratingRef.current
       ) {
         return;
       }
+      const background = slotOnly || document.hidden || !document.hasFocus();
+      if (background && (!lightingRef.current.enabled || !tr.pollProfileSilent)) return;
       inFlight = true;
+      let showingProfile = false;
       try {
-        const delta = await tr.pollHardwareStateSilent();
-        if (!delta || !snapshotRef.current || busyRef.current) return;
+        if (background && Date.now() < retryAfter) return;
+        const delta = background ? null : await tr.pollHardwareStateSilent();
+        const profile = background ? await tr.pollProfileSilent?.() : delta?.profile;
+        if (profile == null) {
+          if (background && connection === '24g') retryAfter = Date.now() + 1000;
+          return;
+        }
+        retryAfter = 0;
+        if (tr !== transportRef.current || !snapshotRef.current || busyRef.current) return;
         const prev = snapshotRef.current;
+        if (document.hidden && connection === '24g' && lightingRef.current.enabled) {
+          // A hidden editor can defer the heavy keymap read until it is visible.
+          if (deferredSlot === profile) return;
+          if (profile !== (deferredSlot ?? prev.settings.profile) && lightingRef.current.slots[profile]) {
+            if (await restoreSwitchLighting(tr, profile, delta)) {
+              deferredSlot = profile;
+              void syncAutoProfileActiveProfile(profile, true);
+              applyGamepadForProfileRef.current(profile, { reason: 'switch' });
+            }
+            return;
+          }
+        }
 
-        if (delta.profile !== prev.settings.profile) {
-          const refreshed = await tr.readFullSnapshot();
+        const needsRestore = pendingLightingRef.current !== null && pendingLightingRef.current !== profile;
+        if (profile !== prev.settings.profile || deferredSlot !== null || needsRestore) {
+          const pending = profile === deferredSlot && !needsRestore ? undefined : profile;
+          if (connection === '24g') {
+            showingProfile = true;
+            setConfirmedProfile(profile);
+          }
+          const refreshed = await readSwitchedProfile(tr, undefined, pending, delta);
+          if (tr !== transportRef.current || !tr.isConnected || busyRef.current) return;
+          const alreadySwitched = deferredSlot === refreshed.settings.profile;
+          deferredSlot = null;
           hydratedDksKeysRef.current.clear();
           for (const cfg of Object.values(refreshed.keys)) {
             if (cfg.mode === 2) {
@@ -3117,16 +3371,19 @@ function GaussApp() {
           }
           setSnapshot(refreshed);
           setActiveLayer('base');
-          void syncAutoProfileActiveProfile(refreshed.settings.profile, true);
-          applyGamepadForProfileRef.current(refreshed.settings.profile, { reason: 'switch' });
+          if (!alreadySwitched) {
+            void syncAutoProfileActiveProfile(refreshed.settings.profile, true);
+            applyGamepadForProfileRef.current(refreshed.settings.profile, { reason: 'switch' });
+          }
           if (hasNativeBackend() && profileIndicatorRef.current.enabled) {
             await applyProfileIndicatorRef.current(profileIndicatorRef.current, refreshed, {
               quiet: true,
             });
           }
-          flashStatus(`Keyboard switched to Profile ${delta.profile + 1}`);
+          flashStatus(`Keyboard switched to Profile ${refreshed.settings.profile + 1}`);
           return;
         }
+        if (!delta) return;
 
         const fnChanged = delta.activeFnLayer !== prev.settings.activeFnLayer;
         const osChanged = delta.osMode !== prev.settings.osMode;
@@ -3188,13 +3445,20 @@ function GaussApp() {
             flashStatus(`Keyboard switched to ${delta.osMode.toUpperCase()} mode`);
           }
         }
+      } catch {
+        // A wireless keyboard may go to sleep during a multi-page refresh.
+        // Leave the previous snapshot in place until the next successful read.
       } finally {
+        if (showingProfile) setConfirmedProfile(null);
         inFlight = false;
       }
     };
+    // Only the slot needs fast polling. Keep the full foreground check at 1 Hz.
+    let tick = 0;
     const id = window.setInterval(() => {
-      void pollOnce();
-    }, 1000);
+      tick = (tick + 1) % (1000 / period);
+      void pollOnce(tick !== 0);
+    }, period);
     const onFocus = () => {
       void pollOnce();
     };
@@ -3203,7 +3467,7 @@ function GaussApp() {
       window.clearInterval(id);
       window.removeEventListener('focus', onFocus);
     };
-  }, [Boolean(snapshot), flashStatus]);
+  }, [Boolean(snapshot), snapshot?.info.connectionType, profileLighting, flashStatus]);
 
   // Global keyboard shortcuts for Undo (Ctrl+Z / Cmd+Z) & Redo (Ctrl+Y / Ctrl+Shift+Z / Cmd+Shift+Z)
   useEffect(() => {
@@ -3703,12 +3967,19 @@ function GaussApp() {
     adcTimerRef.current = window.setInterval(poll, 250);
   };
 
+  const snapshotForExport = (snap: KeyboardSnapshot) => {
+    const saved = lightingRef.current.slots[snap.settings.profile];
+    if (!lightingRef.current.enabled || !saved) return cloneSnapshot(snap);
+    const { ledPowerOff, ...lights } = saved;
+    return cloneSnapshot({ ...snap, ...lights, settings: { ...snap.settings, ledPowerOff } });
+  };
+
   const handleExportJson = async () => {
     if (!snapshot) return;
     const p = (snapshot.settings.profile & 3) as 0 | 1 | 2 | 3;
     const defaultName = `gauss-profile-${p + 1}.json`;
     const payload = {
-      ...snapshot,
+      ...snapshotForExport(snapshot),
       gamepadProfile: gamepadStoreRef.current.profiles[p],
     };
     const jsonText = JSON.stringify(payload, null, 2);
@@ -3876,16 +4147,7 @@ function GaussApp() {
         nextRgb = sourceSnap.rgb
           ? { ...sourceSnap.rgb, direction: sourceSnap.rgb.direction ?? 0 }
           : baseline.rgb;
-        const rgbChanged =
-          nextRgb.mode !== baseline.rgb.mode ||
-          nextRgb.brightness !== baseline.rgb.brightness ||
-          nextRgb.speed !== baseline.rgb.speed ||
-          nextRgb.colorPreset !== baseline.rgb.colorPreset ||
-          nextRgb.direction !== baseline.rgb.direction ||
-          nextRgb.r !== baseline.rgb.r ||
-          nextRgb.g !== baseline.rgb.g ||
-          nextRgb.b !== baseline.rgb.b;
-        if (rgbChanged) {
+        if (rgbSettingsDiffer(nextRgb, baseline.rgb)) {
           await transport.setRgb(nextRgb);
         }
 
@@ -3895,17 +4157,7 @@ function GaussApp() {
             direction: sourceSnap.sideRgb.direction ?? 0,
           };
           const curSide = baseline.sideRgb;
-          const sideChanged =
-            !curSide ||
-            candSide.mode !== curSide.mode ||
-            candSide.brightness !== curSide.brightness ||
-            candSide.speed !== curSide.speed ||
-            candSide.colorPreset !== curSide.colorPreset ||
-            candSide.direction !== curSide.direction ||
-            candSide.r !== curSide.r ||
-            candSide.g !== curSide.g ||
-            candSide.b !== curSide.b;
-          if (sideChanged) {
+          if (!curSide || rgbSettingsDiffer(candSide, curSide)) {
             await transport.setSideRgb(candSide);
           }
           nextSideRgb = candSide;
@@ -4112,6 +4364,7 @@ function GaussApp() {
       };
       snapshotRef.current = updatedSnap;
       setSnapshot(updatedSnap);
+      if (includeRgb) rememberLighting(updatedSnap);
       setMacroSlots({});
       hydratedDksKeysRef.current.clear();
       for (const cfg of Object.values(updatedSnap.keys)) {
@@ -4273,7 +4526,7 @@ function GaussApp() {
       createdAt: now,
       updatedAt: now,
       schemaVersion: 1,
-      snapshot: cloneSnapshot(snap),
+      snapshot: snapshotForExport(snap),
       gamepadProfile: gpSlot,
     };
     commitProfileLibraryWithHistory(`Save profile "${newProfile.name}"`, (prev) =>
@@ -4306,7 +4559,7 @@ function GaussApp() {
           ? {
               ...pr,
               updatedAt: Date.now(),
-              snapshot: cloneSnapshot(snap),
+              snapshot: snapshotForExport(snap),
               gamepadProfile: gpSlot,
             }
           : pr
@@ -4721,7 +4974,11 @@ function GaussApp() {
 
   const webHidSupported = typeof navigator !== 'undefined' && 'hid' in navigator;
   const hidSupported = hasNative || webHidSupported;
-  const autoConnectAttemptedRef = useRef(false);
+  const [startupComplete, setStartupComplete] = useState(false);
+  useEffect(() => {
+    if (snapshot) setStartupComplete(true);
+  }, [snapshot]);
+  const starting = hasNative && !startupComplete && !snapshot && (isDesktop || autoConnect);
   const [recognizedDevices, setRecognizedDevices] = useState<RecognizedDevice[]>([]);
   const [scanningDevices, setScanningDevices] = useState(false);
 
@@ -4739,9 +4996,9 @@ function GaussApp() {
   }, [instanceConflict, snapshot, experimentalBoards]);
 
   useEffect(() => {
-    if (instanceConflict || snapshot) return;
+    if (instanceConflict || snapshot || starting) return;
     void scanRecognizedDevices();
-  }, [instanceConflict, snapshot, hasNative, experimentalBoards, scanRecognizedDevices]);
+  }, [instanceConflict, snapshot, hasNative, starting, experimentalBoards, scanRecognizedDevices]);
 
   useEffect(() => {
     if (instanceConflict || snapshot || hasNative) return;
@@ -5023,7 +5280,7 @@ function GaussApp() {
 
   // Keep Helper's autonomous background indicator payload synced whenever config, library, or keymaps change
   useEffect(() => {
-    if (!helperConnected || !snapshot || transportRef.current?.isSimulator) return;
+    if (!hasNative || !snapshot || transportRef.current?.isSimulator) return;
     const boardKeys = getBoardKeysForSnapshot(snapshot);
     const baseMap = resolveBasePerKeyMap(
       profileIndicator,
@@ -5041,7 +5298,7 @@ function GaussApp() {
         snapshot.info.deviceId
       )
     );
-  }, [helperConnected, profileIndicator, profileLibrary, snapshot?.keymaps, snapshot?.settings.profile, snapshot?.info.deviceId, getBoardKeysForSnapshot]);
+  }, [hasNative, profileIndicator, profileLibrary, snapshot?.keymaps, snapshot?.settings.profile, snapshot?.info.deviceId, getBoardKeysForSnapshot]);
 
   // Live-update indicator LED if Saved Profile colors or slot bindings change while enabled
   const prevProfileLibraryForIndicatorRef = useRef(profileLibrary);
@@ -5526,7 +5783,7 @@ function GaussApp() {
 
   // When Desktop or Gauss Helper is active, push persisted per-profile gamepad store & board capabilities so autonomous tray/hotkey/Fn+F9..F12 work identically
   useEffect(() => {
-    if (!hasNative || isDemoActive) return;
+    if (!hasNative || isDemoActive || starting) return;
     const resolved = resolveGamepadForProfile(realGamepadStore, activeProfileRef.current);
     const unitsPerMm = snapshotRef.current?.info.travelMultiplier ?? 200;
     const maxProfiles = Math.max(
@@ -5553,7 +5810,7 @@ function GaussApp() {
         unitsPerMm,
       }).catch(() => { });
     }
-  }, [hasNative, isDemoActive, helperConnected, hasKnob, realGamepadStore, realGamepadOsdEnabled, realGamepadChimeEnabled, snapshot?.info.travelMultiplier, snapshot?.info.capabilities?.maxProfiles]);
+  }, [hasNative, starting, isDemoActive, helperConnected, hasKnob, realGamepadStore, realGamepadOsdEnabled, realGamepadChimeEnabled, snapshot?.info.travelMultiplier, snapshot?.info.capabilities?.maxProfiles]);
 
   // Listen for global Gamepad toggle hotkey presses (Desktop Tauri mode; Helper handles autonomously via tray-gamepad-toggle)
   useEffect(() => {
@@ -5602,7 +5859,8 @@ function GaussApp() {
         !transportRef.current.isSimulator &&
         snap.profile !== activeProfileRef.current
       ) {
-        void handleSwitchProfile(snap.profile);
+        // The hardware may already be on a newer slot than the cached tray snapshot.
+        void handleRefresh();
       }
     }).then((fn) => {
       unlisten = fn;
@@ -5610,7 +5868,7 @@ function GaussApp() {
     return () => {
       unlisten?.();
     };
-  }, [isDesktop, handleSwitchProfile]);
+  }, [isDesktop, handleRefresh]);
 
   const handleChangeGamepadHotkey = useCallback(
     (next: GamepadHotkey | null) => {
@@ -5776,7 +6034,9 @@ function GaussApp() {
   const knobActionsLabel = `${formatAkkoKeycode(knobCcwCode, osLayout.layoutMap)} / ${formatAkkoKeycode(knobCwCode, osLayout.layoutMap)}`;
 
   useEffect(() => {
-    if (!hasNative) return;
+    // A freshly recreated window has no snapshot yet. Don't reset the
+    // tray's connected device and active profile to "disconnected, P1".
+    if (!hasNative || starting) return;
     const desktopUpdateVer =
       isDesktop && updateStatus?.binary?.hasUpdate
         ? updateStatus.binary.latestVersion
@@ -5841,6 +6101,7 @@ function GaussApp() {
     });
   }, [
     hasNative,
+    starting,
     isDesktop,
     hasKnob,
     autoProfileConfig.profileNames,
@@ -5989,21 +6250,35 @@ function GaussApp() {
     });
   };
 
-  // On Desktop (Tauri) or Web + Gauss Helper, automatically connect if enabled and a supported keyboard is plugged in
+  // Resume the tray's device even if auto-connect on fresh launch is off.
+  // Never run discovery concurrently with the initial handshake on a receiver.
   useEffect(() => {
-    if (instanceConflict || !hasNative || !autoConnect || autoConnectAttemptedRef.current || snapshot) {
-      return;
-    }
-    autoConnectAttemptedRef.current = true;
+    if (instanceConflict || !starting) return;
+    let cancelled = false;
     void (async () => {
-      const detected = await probeDesktopKeyboard({
+      const active = await getActiveDesktopDevice();
+      if (cancelled || transportRef.current?.isConnected) return;
+      const resume = active && getAllowedDevIds(experimentalBoards).includes(active.devId) ? active : undefined;
+      if (!resume && (!autoConnect || !await probeDesktopKeyboard({
         filters: getActiveHidFilters(experimentalBoards),
-      });
-      if (detected && !transportRef.current?.isConnected) {
-        void connectAuto();
+      }))) return;
+      if (cancelled || transportRef.current?.isConnected) return;
+
+      const connected = await connectAuto({ targetPath: resume?.path, resumeDevice: resume });
+      if (!connected && resume && !cancelled) {
+        // A stale handle or a just-woken receiver may need a fresh open.
+        // Retry only the original device, never another attached keyboard.
+        setBusyTask('Reconnecting…');
+        await new Promise(resolve => window.setTimeout(resolve, 600));
+        if (!cancelled && !transportRef.current?.isConnected) {
+          await connectAuto({ targetPath: resume.path });
+        }
       }
-    })();
-  }, [instanceConflict, hasNative, autoConnect, snapshot, experimentalBoards]);
+    })().finally(() => {
+      if (!cancelled) setStartupComplete(true);
+    });
+    return () => { cancelled = true; };
+  }, [instanceConflict, starting, autoConnect, experimentalBoards]);
 
   const isBindingTab = activeTab === 'keymap' || activeTab === 'macros';
   const visualLayer: KeymapLayerId = isBindingTab ? activeLayer : 'base';
@@ -7006,15 +7281,15 @@ function GaussApp() {
                 {[0, 1, 2, 3]
                   .slice(0, snapshot.info.capabilities?.maxProfiles ?? 4)
                   .map((p) => {
-                  const active = snapshot.settings.profile === p;
+                  const active = displayedProfile === p;
                   const nickname = autoProfileConfig.profileNames[p]?.trim();
                   return (
                     <Tooltip
                       key={p}
                       content={
                         nickname
-                          ? `Switch to P${p + 1} · ${nickname} (stores independent actuation, keymap, macros & RGB)`
-                          : `Switch to Onboard Profile ${p + 1} (stores independent actuation, keymap, macros & RGB)`
+                          ? `Switch to P${p + 1} · ${nickname}`
+                          : `Switch to Onboard Profile ${p + 1}`
                       }
                     >
                       <button
@@ -7033,12 +7308,12 @@ function GaussApp() {
                   );
                 })}
               </div>
-              {autoProfileConfig.profileNames[snapshot.settings.profile]?.trim() && (
+              {autoProfileConfig.profileNames[displayedProfile]?.trim() && (
                 <div
-                  key={snapshot.settings.profile}
+                  key={displayedProfile}
                   className="animate-badge-in mt-1 truncate px-1 text-[10.5px] font-medium text-amber-300/90"
                 >
-                  {autoProfileConfig.profileNames[snapshot.settings.profile].trim()}
+                  {autoProfileConfig.profileNames[displayedProfile].trim()}
                 </div>
               )}
             </div>
@@ -7804,6 +8079,8 @@ function GaussApp() {
                   profileNames={autoProfileConfig.profileNames}
                   keymaps={snapshot.keymaps}
                   profileLibrary={profileLibrary}
+                  profileLighting={profileLighting}
+                  onToggleProfileLighting={handleToggleProfileLighting}
                   profileIndicator={profileIndicator}
                   pickingIndicatorKey={pickingIndicatorKey}
                   onTogglePickingIndicatorKey={() => {

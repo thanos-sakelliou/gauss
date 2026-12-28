@@ -35,7 +35,7 @@ import {
   translateColorPresetFromWire,
 } from './packets';
 import type { RongyuanBoardProfile, RongyuanMatrixSlot } from './types';
-import { getLinkConnectionType } from './wirelessLink';
+import { DongleHidLink, getLinkConnectionType } from './wirelessLink';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -70,6 +70,13 @@ export class RongyuanConfigTransport implements KeyboardTransport {
   private hwEventListeners = new Set<(ev: DeviceHardwareEvent) => void>();
   private logSeq = 1;
   private telemetryCb: ((ev: TelemetryEvent) => void) | null = null;
+  // Session-only. Never reuse live settings, lighting or a different slot's keys.
+  private readonly profileTables = new Map<number, {
+    firmware: number;
+    os: string;
+    expires: number;
+    tables: Pick<KeyboardSnapshot, 'keys' | 'keymaps' | 'actionSlots'>;
+  }>();
   private lastWriteAt = 0;
   private lastFlashCommitAt = 0;
   private resolvedTravelMultiplier = 100;
@@ -248,6 +255,11 @@ export class RongyuanConfigTransport implements KeyboardTransport {
     if (items.length === 0) return;
     return this.enqueue(async () => {
       if (!this.link.isOpen) throw new Error('Keyboard not connected');
+      // Profile selection, lighting and power leave the key tables intact.
+      // Invalidate before any other write, including a partial or failed edit.
+      if (items.some(({ cmd }) => ![0x04, 0x05, 0x07, 0x08, 0x0c].includes(cmd))) {
+        this.profileTables.clear();
+      }
       await this.waitForFlashCooldown();
 
       const interDelay = this.isSimulator ? 0 : (opts?.interDelayMs ?? 12);
@@ -548,8 +560,9 @@ export class RongyuanConfigTransport implements KeyboardTransport {
   }
 
   async disconnect(): Promise<void> {
+    this.profileTables.clear();
     try {
-      if (this.link.isOpen) {
+      if (this.link.isOpen && getLinkConnectionType(this.link) === 'usb') {
         await this.sendOnly(0x1b, [0], 'Stop travel stream');
       }
     } catch {
@@ -558,9 +571,52 @@ export class RongyuanConfigTransport implements KeyboardTransport {
     await this.link.close();
   }
 
+  async pollProfileSilent(verify = false): Promise<number | null> {
+    if (!this.link.isOpen || this.isSimulator) return null;
+    if (verify) await this.waitForFlashCooldown();
+    const lastWrite = this.lastWriteAt;
+    if (!verify && Date.now() - lastWrite < 120) return null;
+    try {
+      if (getLinkConnectionType(this.link) !== 'usb') {
+        if (!(this.link instanceof DongleHidLink) || !(await this.link.canPollProfile())) return null;
+      }
+      const [reply] = await this.transactBatch([{ cmd: 0x84 }], true);
+      const max = Math.min(4, this.profile.layers || 4);
+      return reply[0] === 0x84 && reply[1] < max && this.lastWriteAt === lastWrite
+        ? reply[1] : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private decodeLighting(power: Uint8Array, rgb: Uint8Array) {
+    return {
+      ledPowerOff: this.profile.capabilities.classO8 ? power[3] === 1 : (power[1] ?? 0) !== 0,
+      winLock: (power[2] ?? 0) !== 0,
+      rgb: decodeRgbResponse(rgb, this.profile.rgbConstants),
+    };
+  }
+
+  async readSwitchLighting() {
+    if (!this.link.isOpen) return null;
+    await this.waitForFlashCooldown();
+    const lastWrite = this.lastWriteAt;
+    // The slot is checked immediately before writing. Fn and OS settings
+    // can wait for the full refresh, saving two receiver round trips.
+    try {
+      const [power, rgb] = await this.transactBatch([{ cmd: 0x85 }, { cmd: 0x87 }], true);
+      if (lastWrite !== this.lastWriteAt || power.length < 4 || power[0] !== 0x85 ||
+          rgb.length < 8 || rgb[0] !== 0x87 || rgb[1] > 25) return null;
+      return this.decodeLighting(power, rgb);
+    } catch {
+      return null;
+    }
+  }
+
   async pollHardwareStateSilent(): Promise<HardwareStateDelta | null> {
     if (!this.link.isOpen) return null;
-    if (!this.isSimulator && Date.now() - this.lastWriteAt < 1800) return null;
+    const lastWrite = this.lastWriteAt;
+    if (!this.isSimulator && Date.now() - lastWrite < 1800) return null;
     try {
       const [rProf, rPwr, rSys, rRgb] = await this.transactBatch(
         [
@@ -571,7 +627,7 @@ export class RongyuanConfigTransport implements KeyboardTransport {
         ],
         true
       );
-      if (!this.isSimulator && Date.now() - this.lastWriteAt < 1800) return null;
+      if (this.lastWriteAt !== lastWrite) return null;
       if (
         rProf[0] !== 0x84 ||
         rPwr[0] !== 0x85 ||
@@ -585,13 +641,9 @@ export class RongyuanConfigTransport implements KeyboardTransport {
         return null;
       }
 
-      const ledPowerOff = this.profile.capabilities.classO8
-        ? (rPwr[3] ?? 0) === 1
-        : (rPwr[1] ?? 0) !== 0;
       const powerSave = this.profile.capabilities.classO8
         ? (rPwr[3] ?? 0) === 1
         : (rPwr[1] ?? 0) === 1;
-      const winLock = (rPwr[2] ?? 0) !== 0;
       this.link.batterySource?.setPowerSave?.(powerSave);
 
       return {
@@ -601,9 +653,7 @@ export class RongyuanConfigTransport implements KeyboardTransport {
         antiJitter: (rSys[3] ?? 0) !== 0,
         stabilizerLevel: rSys[4] ?? 0,
         wasdArrowSwap: (rSys[5] ?? 0) !== 0,
-        ledPowerOff,
-        winLock,
-        rgb: decodeRgbResponse(rRgb, this.profile.rgbConstants),
+        ...this.decodeLighting(rPwr, rRgb),
       };
     } catch {
       return null;
@@ -671,8 +721,11 @@ export class RongyuanConfigTransport implements KeyboardTransport {
     return this.decodeKeymapChunks(chunks, defaults);
   }
 
-  async readFullSnapshot(): Promise<KeyboardSnapshot> {
-    // 1. Core metadata & settings
+  async readFullSnapshot(options?: { switching?: boolean }): Promise<KeyboardSnapshot> {
+    const receiver = !this.isSimulator && getLinkConnectionType(this.link) === '24g';
+    const lastWrite = this.lastWriteAt;
+    if (!options?.switching) this.profileTables.clear();
+    // Always read device identity, current slot and live settings.
     const [rVer, rProf, rRate, rPwr, rSys, rRgb] = await this.transactBatch([
       { cmd: 0x8f, note: 'Get Device Info' },
       { cmd: 0x84, note: 'Get Profile' },
@@ -683,6 +736,11 @@ export class RongyuanConfigTransport implements KeyboardTransport {
     ]);
 
     const parsedVer = parseUsbVersionResponse(rVer);
+    if (receiver && (!parsedVer.valid || parsedVer.devId !== this.profile.id || rProf[0] !== 0x84 ||
+        !(rProf[1] < Math.min(4, this.profile.layers || 4)))) {
+      this.profileTables.clear();
+      throw new Error('Could not confirm the wireless keyboard and active profile.');
+    }
     if (parsedVer.valid && parsedVer.fwVersionNum > 0) {
       this.fwVersionNum = parsedVer.fwVersionNum;
     }
@@ -690,9 +748,7 @@ export class RongyuanConfigTransport implements KeyboardTransport {
 
     const profile = (rProf[1] ?? 0) & 3;
     const osMode: 'win' | 'mac' = rSys[1] === 1 ? 'mac' : 'win';
-    const ledPowerOff = this.profile.capabilities.classO8
-      ? (rPwr[3] ?? 0) === 1
-      : (rPwr[1] ?? 0) !== 0;
+    const { rgb, ...power } = this.decodeLighting(rPwr, rRgb);
 
     const settings: DeviceSettings = {
       profile,
@@ -702,14 +758,79 @@ export class RongyuanConfigTransport implements KeyboardTransport {
       antiJitter: (rSys[3] ?? 0) !== 0,
       stabilizerLevel: rSys[4] ?? 0,
       wasdArrowSwap: (rSys[5] ?? 0) !== 0,
-      ledPowerOff,
-      winLock: (rPwr[2] ?? 0) !== 0,
+      ...power,
       debounceMisc: rSys[6] ?? 0,
     };
 
-    const rgb = decodeRgbResponse(rRgb, this.profile.rgbConstants);
+    const cached = receiver && options?.switching ? this.profileTables.get(profile) : undefined;
+    const reuse = cached && cached.firmware === parsedVer.fwVersionNum && cached.os === osMode &&
+      Date.now() < cached.expires;
+    const tables = reuse ? structuredClone(cached.tables) : await this.readProfileTables(info, settings);
 
-    // 2. Hall-effect tables (CMD 0xE5):
+    // Per-key custom RGB (GET_USERPIC = 0x8C, bulk flag 0xFF at args[1], 6 chunks = 384 bytes)
+    const rgbPicReqs = Array.from({ length: 6 }, (_, c) => ({
+      cmd: 0x8c,
+      args: [0, 0xff, c],
+      note: `Get Per-Key RGB #${c}`,
+    }));
+    const rgbPicChunks = await this.transactBatch(rgbPicReqs);
+    if (receiver && (rgbPicChunks.length !== 6 || rgbPicChunks.some(page => page.length < 64))) {
+      throw new Error('Incomplete wireless lighting data. Please try again.');
+    }
+    const rgbRaw = new Uint8Array(384);
+    for (let c = 0; c < 6; c++) {
+      rgbRaw.set(rgbPicChunks[c].subarray(0, 64), c * 64);
+    }
+    const perKeyRgb: Record<number, RgbColor> = {};
+    for (const idx of this.activeKeyIndices) {
+      const off = idx * 3;
+      if (off + 2 < rgbRaw.length) {
+        perKeyRgb[idx] = {
+          r: rgbRaw[off],
+          g: rgbRaw[off + 1],
+          b: rgbRaw[off + 2],
+        };
+      }
+    }
+
+    // Optional side LED strip settings (GET_SLEDPARAM = 0x88)
+    let sideRgb: RgbSettings | undefined;
+    if (this.profile.capabilities.supportsSideLed) {
+      try {
+        const rSide = await this.transact(0x88, [], 'Get Side LED Settings', 12);
+        if (rSide[0] === 0x88) {
+          sideRgb = decodeRgbResponse(rSide, this.profile.rgbConstants);
+        }
+      } catch {
+        // ignore if unsupported
+      }
+    }
+
+    if (receiver) {
+      // A shortcut during a long read can otherwise mix two profiles.
+      // Use the normal queued read here. An opportunistic background poll
+      // would skip a busy receiver and incorrectly abort a valid connection.
+      const [check] = await this.transactBatch([{ cmd: 0x84 }], true);
+      if (this.lastWriteAt !== lastWrite || check[0] !== 0x84 || check[1] !== profile) {
+        this.profileTables.clear();
+        throw new Error('Wireless profile changed during refresh. Please try again.');
+      }
+      if (!reuse && parsedVer.fwVersionNum > 0) {
+        this.profileTables.set(profile, {
+          firmware: this.fwVersionNum, os: osMode, expires: Date.now() + 120_000,
+          tables: structuredClone(tables),
+        });
+      }
+    }
+    return {
+      info, settings, rgb, ...(sideRgb ? { sideRgb } : {}), perKeyRgb, ...tables,
+      slots: this.slots,
+      defaultFnKeymaps: { win: this.defaultFnWinMap, mac: this.defaultFnMacMap },
+    };
+  }
+
+  private async readProfileTables(info: DeviceInfo, { profile, osMode }: DeviceSettings) {
+    // Hall-effect tables (CMD 0xE5):
     // u16 LE (4 pages): 0x00 Actuation, 0x01 Release, 0x02 RT Press, 0x03 RT Release, 0x04 DKS Shallow, 0x06 Bottom DZ
     // u8 (2 pages): 0x05 MT Delay, 0x07 Mode+RT, 0x09 SOCD Partner, 0xFC Switch Type
     // 0xFB Top DZ: class Z = uint16 LE (4 pages, tolerating empty/failed pages 2..3), base t = uint8 (2 pages)
@@ -861,30 +982,7 @@ export class RongyuanConfigTransport implements KeyboardTransport {
       };
     }
 
-    // 3. Per-key custom RGB (GET_USERPIC = 0x8C, bulk flag 0xFF at args[1], 6 chunks = 384 bytes)
-    const rgbPicReqs = Array.from({ length: 6 }, (_, c) => ({
-      cmd: 0x8c,
-      args: [0, 0xff, c],
-      note: `Get Per-Key RGB #${c}`,
-    }));
-    const rgbPicChunks = await this.transactBatch(rgbPicReqs);
-    const rgbRaw = new Uint8Array(384);
-    for (let c = 0; c < 6; c++) {
-      rgbRaw.set(rgbPicChunks[c].subarray(0, 64), c * 64);
-    }
-    const perKeyRgb: Record<number, RgbColor> = {};
-    for (const idx of this.activeKeyIndices) {
-      const off = idx * 3;
-      if (off + 2 < rgbRaw.length) {
-        perKeyRgb[idx] = {
-          r: rgbRaw[off],
-          g: rgbRaw[off + 1],
-          b: rgbRaw[off + 2],
-        };
-      }
-    }
-
-    // 4. Keymaps (Base + Fn1 + optional Fn2)
+    // Keymaps (Base + Fn1 + optional Fn2)
     const fnLayerCount = info.capabilities?.fnLayerCount ?? 2;
     const [baseMap, fn1Map, fn2Map] = await Promise.all([
       this.readKeymapLayer(profile, osMode, 'base'),
@@ -892,7 +990,7 @@ export class RongyuanConfigTransport implements KeyboardTransport {
       fnLayerCount >= 2 ? this.readKeymapLayer(profile, osMode, 'fn2') : Promise.resolve({}),
     ]);
 
-    // 4b. Conditionally read DKS / Mod-Tap action sub-layers 1..3 via 0x8A
+    // Conditionally read DKS / Mod-Tap action sub-layers 1..3 via 0x8A
     const hasDksOrMt = Object.values(keys).some((k) => k.mode === 2 || k.mode === 3);
     const hasDks = Object.values(keys).some((k) => k.mode === 2);
     const readActionSubLayer = async (subLayer: 1 | 2 | 3): Promise<Record<number, number>> => {
@@ -910,30 +1008,10 @@ export class RongyuanConfigTransport implements KeyboardTransport {
       hasDks ? readActionSubLayer(3) : Promise.resolve<Record<number, number>>({}),
     ]);
 
-    // Optional side LED strip settings (GET_SLEDPARAM = 0x88)
-    let sideRgb: RgbSettings | undefined;
-    if (this.profile.capabilities.supportsSideLed) {
-      try {
-        const rSide = await this.transact(0x88, [], 'Get Side LED Settings', 12);
-        if (rSide[0] === 0x88) {
-          sideRgb = decodeRgbResponse(rSide, this.profile.rgbConstants);
-        }
-      } catch {
-        // ignore if unsupported
-      }
-    }
-
     return {
-      info,
-      settings,
-      rgb,
-      ...(sideRgb ? { sideRgb } : {}),
-      perKeyRgb,
       keys,
       keymaps: { base: baseMap, fn1: fn1Map, fn2: fn2Map },
       actionSlots: { 0: baseMap, 1: slot1Map, 2: slot2Map, 3: slot3Map },
-      slots: this.slots,
-      defaultFnKeymaps: { win: this.defaultFnWinMap, mac: this.defaultFnMacMap },
     };
   }
 
@@ -1145,7 +1223,9 @@ export class RongyuanConfigTransport implements KeyboardTransport {
     }
   }
 
-  async writePerKeyRgb(colors: Record<number, RgbColor>, slot = 0): Promise<void> {
+  async writePerKeyRgb(
+    colors: Record<number, RgbColor>, slot = 0, beforeCommit?: () => Promise<void>
+  ): Promise<void> {
     // Read-modify-write on GET_USERPIC (0x8C, bulk flag 0xFF at args[1]) so unmapped LEDs are preserved
     const readReqs = Array.from({ length: 6 }, (_, c) => ({
       cmd: 0x8c,
@@ -1153,18 +1233,29 @@ export class RongyuanConfigTransport implements KeyboardTransport {
       note: `RMW Read Per-Key RGB #${c}`,
     }));
     const existing = await this.transactBatch(readReqs);
+    if (existing.length !== 6 || existing.some(page => page.length < 64)) {
+      throw new Error('Incomplete per-key lighting data. Please try again.');
+    }
     const raw = new Uint8Array(384);
     for (let c = 0; c < 6; c++) {
       raw.set(existing[c].subarray(0, 64), c * 64);
     }
 
+    let changed = false;
     for (const [kStr, c] of Object.entries(colors)) {
       const idx = Number(kStr);
       if (!Number.isInteger(idx) || idx < 0 || idx >= 126 || !c) continue;
       const off = idx * 3;
+      if (raw[off] !== c.r || raw[off + 1] !== c.g || raw[off + 2] !== c.b) changed = true;
       raw[off] = c.r & 0xff;
       raw[off + 1] = c.g & 0xff;
       raw[off + 2] = c.b & 0xff;
+    }
+
+    if (beforeCommit) {
+      // Compare with the keyboard, even if the UI still shows the previous slot.
+      if (!changed) return;
+      await beforeCommit();
     }
 
     // Per-key RGB write: 7 chunks (0..5 = 56B, chunk 6 = 42B -> 378B = 126 * 3, commit=1)

@@ -85,6 +85,16 @@ export interface NativeHidDiscoveredDevice {
   battery?: number | null;
 }
 
+export async function getActiveDesktopDevice(): Promise<NativeHidDiscoveredDevice | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return await invoke<NativeHidDiscoveredDevice | null>('hid_active_device');
+  } catch {
+    return null;
+  }
+}
+
 export async function listNativeHidDevices(
   opts?: HidConnectOptions
 ): Promise<NativeHidDiscoveredDevice[]> {
@@ -1321,7 +1331,8 @@ interface TauriInputReportPayload {
 
 export function createTauriHidLink(
   telemetryReportId: number,
-  defaultOpts?: HidConnectOptions
+  defaultOpts?: HidConnectOptions,
+  resumeDevice?: NativeHidDiscoveredDevice
 ): HidLink {
   let opened = false;
   let productName = '';
@@ -1400,7 +1411,10 @@ export function createTauriHidLink(
 
       const mergedOpts = opts ?? defaultOpts;
       try {
-        const res = await invoke<TauriConnectResult>('hid_connect', {
+        // Reattach the event handler without tearing down the tray's connection.
+        const existing = resumeDevice;
+        resumeDevice = undefined;
+        const res = existing ?? await invoke<TauriConnectResult>('hid_connect', {
           filters: mergedOpts?.filters ?? null,
           allowedDevIds: mergedOpts?.allowedDevIds ?? null,
           targetPath: mergedOpts?.targetPath ?? null,
@@ -1552,6 +1566,16 @@ export async function saveJsonFileDialog(
   }
 
   return 'unsupported';
+}
+
+/** Load or replace one model's lighting settings in the shared Desktop/Helper store. */
+export async function nativeProfileLighting(deviceId: number, data?: unknown): Promise<unknown> {
+  const request = { deviceId, data };
+  if (isTauriDesktop()) {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return invoke('profile_lighting', { request });
+  }
+  return helperPost('/api/profile-lighting', request);
 }
 
 export async function loadProfileLibraryNative(): Promise<string | null> {

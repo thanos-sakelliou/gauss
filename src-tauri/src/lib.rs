@@ -523,13 +523,21 @@ fn apply_profile_indicator_autonomous(app: &AppHandle, profile: u8) {
         Ok(g) => g.profile_indicator_sync.clone(),
         Err(_) => return,
     };
+    let hid = app.state::<HidState>();
+    match hid.restore_profile_lighting(profile, sync.as_ref()) {
+        Ok(false) => {}
+        Ok(true) => return,
+        Err(e) => {
+            eprintln!("Profile lighting: {e}");
+            return;
+        }
+    }
     let Some(sync) = sync else {
         return;
     };
     if !sync.enabled {
         return;
     }
-    let hid = app.state::<HidState>();
     let Ok(mode) = hid.read_rgb_mode() else {
         return;
     };
@@ -565,6 +573,16 @@ fn handle_hardware_profile_switched(app: &AppHandle, profile: u8) {
     }
     ts.pending_resume_sync.store(true, Ordering::SeqCst);
     push_native_tray_state(app);
+    let tooltip = ts.snapshot.lock().ok().map(|snap| {
+        let version = snap.update_available_version.as_ref()
+            .map(|v| format!("Update v{v} available · ")).unwrap_or_default();
+        let rate = if snap.polling_label.is_empty() { String::new() }
+            else { format!(" · {}", snap.polling_label) };
+        format!("Gauss — {version}P{}{rate} ({})", clamped + 1, snap.firmware)
+    });
+    if let Some(text) = tooltip {
+        update_tray_tooltip(app.clone(), text);
+    }
     apply_gamepad_for_profile_autonomous(app, clamped);
     std::thread::sleep(std::time::Duration::from_millis(85));
     apply_profile_indicator_autonomous(app, clamped);
@@ -1077,6 +1095,11 @@ fn sync_desktop_prefs(
         }
     }
     push_native_tray_state(&app);
+}
+
+#[tauri::command]
+fn profile_lighting(request: hid::profile_lighting::Request) -> Result<serde_json::Value, String> {
+    hid::profile_lighting::access(request)
 }
 
 #[tauri::command]
@@ -1941,6 +1964,26 @@ pub fn run() {
                 }));
             }
 
+            {
+                let app = app.handle().clone();
+                hid::profile_lighting::watch_background(move |id, period| {
+                    let ts = app.state::<TrayState>();
+                    if is_main_ui_visible() || ts.quitting.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let current = || ts.snapshot.lock().ok()
+                        .filter(|s| s.connected && !s.is_simulator)
+                        .map(|s| s.profile);
+                    let Some(previous) = current() else { return };
+                    let hid = app.state::<HidState>();
+                    if let Some(slot) = hid.background_profile_change(id, previous, period) {
+                        if !is_main_ui_visible() && current() == Some(previous) {
+                            handle_hardware_profile_switched(&app, slot);
+                        }
+                    }
+                });
+            }
+
             // Arm persisted background features immediately (works even when launched --minimized with zero WebView2!)
             let initial_cfg = app
                 .state::<TrayState>()
@@ -2040,6 +2083,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             hid::hid_probe_connected,
             hid::hid_list_devices,
+            hid::hid_active_device,
             hid::hid_connect,
             hid::hid_disconnect,
             hid::hid_send_feature,
@@ -2056,6 +2100,7 @@ pub fn run() {
             hide_to_tray,
             update_tray_tooltip,
             sync_desktop_prefs,
+            profile_lighting,
             sync_profile_indicator,
             sync_tray_state,
             get_tray_state,
